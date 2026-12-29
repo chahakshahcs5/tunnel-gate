@@ -6,6 +6,8 @@ Register any app once, get an isolated `appId` + `secret`, and expose its domain
 
 ## Architecture
 
+See [docs/architecture.md](docs/architecture.md) for the full topology, wire protocol, multi-domain TLS flow, security model, and operational trade-offs.
+
 ```
 Internet
   ├─ HTTPS / WS (any registered domain) ──▶ Caddy (:80/:443, wildcard DNS-01 + On-Demand TLS)
