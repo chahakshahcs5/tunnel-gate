@@ -14,7 +14,9 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sort"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -33,38 +35,147 @@ type Config struct {
 	UDP    []transport.PortRoute `json:"udp,omitempty"`
 }
 
-func main() {
-	cfgPath := flag.String("config", "tunnel-client.json", "path to JSON config file")
-	flag.Parse()
-
-	log := slog.New(slog.NewTextHandler(os.Stdout, nil))
-	raw, err := os.ReadFile(*cfgPath)
+func loadConfigFile(path string) (Config, string, error) {
+	raw, err := os.ReadFile(path)
 	if err != nil {
-		log.Error("read config", "path", *cfgPath, "err", err)
-		os.Exit(1)
+		return Config{}, "", err
 	}
 	var cfg Config
 	if err := json.Unmarshal(raw, &cfg); err != nil {
-		log.Error("parse config", "err", err)
-		os.Exit(1)
+		return Config{}, "", err
 	}
 	if cfg.Server == "" || cfg.AppID == "" || cfg.Secret == "" {
-		log.Error("config requires server, appId, and secret")
+		return Config{}, "", errors.New("config requires server, appId, and secret")
+	}
+	return cfg, canonicalConfigKey(cfg), nil
+}
+
+func canonicalConfigKey(cfg Config) string {
+	httpRoutes := make([]transport.HTTPRoute, len(cfg.HTTP))
+	for i, rt := range cfg.HTTP {
+		domains := append([]string(nil), rt.Domains...)
+		sort.Strings(domains)
+		httpRoutes[i] = transport.HTTPRoute{Domains: domains, Target: rt.Target}
+	}
+	sort.Slice(httpRoutes, func(i, j int) bool {
+		di := strings.Join(httpRoutes[i].Domains, ",")
+		dj := strings.Join(httpRoutes[j].Domains, ",")
+		if di != dj {
+			return di < dj
+		}
+		return httpRoutes[i].Target < httpRoutes[j].Target
+	})
+	tcpRoutes := sortedPortRoutes(cfg.TCP)
+	udpRoutes := sortedPortRoutes(cfg.UDP)
+	b, _ := json.Marshal(Config{
+		Server: cfg.Server,
+		AppID:  cfg.AppID,
+		Secret: cfg.Secret,
+		HTTP:   httpRoutes,
+		TCP:    tcpRoutes,
+		UDP:    udpRoutes,
+	})
+	return string(b)
+}
+
+func sortedPortRoutes(in []transport.PortRoute) []transport.PortRoute {
+	if len(in) == 0 {
+		return nil
+	}
+	out := append([]transport.PortRoute(nil), in...)
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].PublicPort != out[j].PublicPort {
+			return out[i].PublicPort < out[j].PublicPort
+		}
+		return out[i].Target < out[j].Target
+	})
+	return out
+}
+
+func watchConfig(ctx context.Context, path string, interval time.Duration, initialKey string, onChange func(Config, string)) {
+	if interval <= 0 {
+		return
+	}
+	curKey := initialKey
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			next, key, err := loadConfigFile(path)
+			if err != nil {
+				continue
+			}
+			if key != curKey {
+				curKey = key
+				onChange(next, key)
+			}
+		}
+	}
+}
+
+func main() {
+	cfgPath := flag.String("config", "tunnel-client.json", "path to JSON config file")
+	reloadInterval := flag.Duration("reload-interval", 2*time.Second, "poll interval to reload config changes (0 disables)")
+	flag.Parse()
+
+	log := slog.New(slog.NewTextHandler(os.Stdout, nil))
+	cfg, cfgKey, err := loadConfigFile(*cfgPath)
+	if err != nil {
+		log.Error("load config", "path", *cfgPath, "err", err)
 		os.Exit(1)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	var (
+		mu       sync.Mutex
+		curCfg   = cfg
+		cancelFn context.CancelFunc
+		reloaded bool
+	)
+	if *reloadInterval > 0 {
+		go watchConfig(ctx, *cfgPath, *reloadInterval, cfgKey, func(next Config, _ string) {
+			mu.Lock()
+			curCfg = next
+			reloaded = true
+			fn := cancelFn
+			mu.Unlock()
+			log.Info("config changed; reloading tunnel", "http", len(next.HTTP), "tcp", len(next.TCP), "udp", len(next.UDP))
+			if fn != nil {
+				fn()
+			}
+		})
+	}
+
 	backoff := time.Second
 	for {
 		if ctx.Err() != nil {
 			return
 		}
+		sessCtx, cancelSess := context.WithCancel(ctx)
+		mu.Lock()
+		activeCfg := curCfg
+		reloaded = false
+		cancelFn = cancelSess
+		mu.Unlock()
+
 		start := time.Now()
-		err := runOnce(ctx, cfg, log)
+		err := runOnce(sessCtx, activeCfg, log)
+		cancelSess()
 		if ctx.Err() != nil {
 			return
+		}
+		mu.Lock()
+		didReload := reloaded
+		cancelFn = nil
+		mu.Unlock()
+		if didReload {
+			backoff = time.Second
+			continue
 		}
 		if time.Since(start) > 60*time.Second {
 			backoff = time.Second
