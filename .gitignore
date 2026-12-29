@@ -1,0 +1,8 @@
+dist/
+*.exe
+apps.json
+tunnel-client.json
+*.key
+*.pem
+*_token
+.env
