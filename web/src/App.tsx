@@ -11,14 +11,53 @@ import type { AuthState, Overview, SessionInfo, TunnelApp } from './types'
 
 type Tab = 'tunnels' | 'keys' | 'admin'
 
+interface AppRoute {
+  tab: Tab
+  selectedId: string | null
+}
+
+function parseRoute(pathname: string): AppRoute {
+  const clean = pathname.replace(/\/+$/, '') || '/'
+  if (clean === '/keys' || clean === '/api-docs') return { tab: 'keys', selectedId: null }
+  if (clean === '/admin') return { tab: 'admin', selectedId: null }
+  const m = clean.match(/^\/tunnels\/([^/]+)$/)
+  if (m) return { tab: 'tunnels', selectedId: decodeURIComponent(m[1]) }
+  return { tab: 'tunnels', selectedId: null }
+}
+
+function routeToPath(route: AppRoute): string {
+  if (route.tab === 'keys') return '/keys'
+  if (route.tab === 'admin') return '/admin'
+  if (route.selectedId) return `/tunnels/${encodeURIComponent(route.selectedId)}`
+  return '/'
+}
+
 export default function App() {
   const [auth, setAuth] = useState<AuthState | null>(null)
-  const [tab, setTab] = useState<Tab>('tunnels')
+  const [route, setRoute] = useState<AppRoute>(() => parseRoute(window.location.pathname))
   const [apps, setApps] = useState<TunnelApp[]>([])
+  const [appsLoaded, setAppsLoaded] = useState(false)
   const [overview, setOverview] = useState<Overview | null>(null)
-  const [selectedId, setSelectedId] = useState<string | null>(null)
   const [showCreate, setShowCreate] = useState(false)
   const [error, setError] = useState('')
+
+  const tab = route.tab
+  const selectedId = route.selectedId
+
+  const navigate = useCallback((next: AppRoute, replace = false) => {
+    const path = routeToPath(next)
+    if (window.location.pathname !== path) {
+      if (replace) window.history.replaceState(null, '', path)
+      else window.history.pushState(null, '', path)
+    }
+    setRoute(next)
+  }, [])
+
+  useEffect(() => {
+    const onPop = () => setRoute(parseRoute(window.location.pathname))
+    window.addEventListener('popstate', onPop)
+    return () => window.removeEventListener('popstate', onPop)
+  }, [])
 
   const loadAuth = useCallback(async () => {
     const a = await api<AuthState>('/api/auth/me')
@@ -34,14 +73,23 @@ export default function App() {
       ])
       setOverview(ov)
       setApps((ap.apps || []).sort((a, b) => a.name.localeCompare(b.name)))
+      setAppsLoaded(true)
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load tunnels')
+      setAppsLoaded(true)
     }
   }, [])
 
   useEffect(() => {
     void loadAuth()
   }, [loadAuth])
+
+  useEffect(() => {
+    if (!auth?.authenticated) return
+    if (route.tab === 'admin' && !auth.isAdmin) {
+      navigate({ tab: 'tunnels', selectedId: null }, true)
+    }
+  }, [auth?.authenticated, auth?.isAdmin, route.tab, navigate])
 
   useEffect(() => {
     if (!auth?.authenticated) return
@@ -53,9 +101,9 @@ export default function App() {
   async function logout() {
     await api('/api/auth/logout', { method: 'POST' })
     setApps([])
+    setAppsLoaded(false)
     setOverview(null)
-    setSelectedId(null)
-    setTab('tunnels')
+    navigate({ tab: 'tunnels', selectedId: null }, true)
     await loadAuth()
   }
 
@@ -84,7 +132,7 @@ export default function App() {
           <div className="flex items-center gap-6">
             <button
               type="button"
-              onClick={() => { setTab('tunnels'); setSelectedId(null) }}
+              onClick={() => navigate({ tab: 'tunnels', selectedId: null })}
               className="flex items-center gap-2.5 cursor-pointer"
             >
               <div className="w-7 h-7 rounded-lg bg-emerald-600 flex items-center justify-center text-white shadow-xs">
@@ -99,14 +147,14 @@ export default function App() {
             <nav className="flex items-center gap-1 text-sm">
               <button
                 type="button"
-                onClick={() => { setTab('tunnels'); setSelectedId(null) }}
+                onClick={() => navigate({ tab: 'tunnels', selectedId: null })}
                 className={`px-3 py-1.5 rounded-lg font-medium transition cursor-pointer ${tab === 'tunnels' ? 'bg-slate-100 text-slate-900' : 'text-slate-600 hover:text-slate-900 hover:bg-slate-50'}`}
               >
                 Tunnels
               </button>
               <button
                 type="button"
-                onClick={() => setTab('keys')}
+                onClick={() => navigate({ tab: 'keys', selectedId: null })}
                 className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-medium transition cursor-pointer ${tab === 'keys' ? 'bg-slate-100 text-slate-900' : 'text-slate-600 hover:text-slate-900 hover:bg-slate-50'}`}
               >
                 <KeyRound className="w-3.5 h-3.5" /> API &amp; Docs
@@ -114,7 +162,7 @@ export default function App() {
               {auth.isAdmin && (
                 <button
                   type="button"
-                  onClick={() => setTab('admin')}
+                  onClick={() => navigate({ tab: 'admin', selectedId: null })}
                   className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-medium transition cursor-pointer ${tab === 'admin' ? 'bg-slate-100 text-slate-900' : 'text-slate-600 hover:text-slate-900 hover:bg-slate-50'}`}
                 >
                   <Shield className="w-3.5 h-3.5" /> Admin
@@ -147,12 +195,28 @@ export default function App() {
           <KeysDocsView panelHost={auth.panelHost} defaultDomain={auth.defaultDomain} version={auth.version} />
         ) : tab === 'admin' && auth.isAdmin ? (
           <AdminView currentUserId={auth.user?.id} />
+        ) : selectedId && !appsLoaded ? (
+          <div className="rounded-2xl bg-white border border-slate-200 p-10 text-center text-xs text-slate-500">
+            Loading tunnel...
+          </div>
+        ) : selectedId && !selectedApp ? (
+          <div className="rounded-2xl bg-white border border-slate-200 p-10 text-center space-y-3">
+            <div className="text-sm font-medium text-slate-900">Tunnel not found</div>
+            <p className="text-xs text-slate-500 font-mono">{selectedId}</p>
+            <button
+              type="button"
+              onClick={() => navigate({ tab: 'tunnels', selectedId: null }, true)}
+              className="px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer"
+            >
+              Back to Tunnels
+            </button>
+          </div>
         ) : selectedApp ? (
           <TunnelDetail
             app={selectedApp}
             session={sessionMap.get(selectedApp.id)}
             isAdmin={!!auth.isAdmin}
-            onBack={() => setSelectedId(null)}
+            onBack={() => navigate({ tab: 'tunnels', selectedId: null })}
             onChanged={() => void loadData()}
           />
         ) : (
@@ -222,7 +286,7 @@ export default function App() {
                   return (
                     <div
                       key={a.id}
-                      onClick={() => setSelectedId(a.id)}
+                      onClick={() => navigate({ tab: 'tunnels', selectedId: a.id })}
                       className="rounded-2xl bg-white border border-slate-200 hover:border-emerald-400 hover:shadow-md p-5 space-y-3 transition cursor-pointer shadow-xs"
                     >
                       <div className="flex items-start justify-between gap-2">

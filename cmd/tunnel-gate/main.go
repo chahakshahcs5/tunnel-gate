@@ -43,7 +43,7 @@ import (
 	"tunnel-gate/internal/transport"
 )
 
-const version = "0.5.2"
+const version = "0.5.3"
 
 // TLSRule authorizes an app to expose a hostname + ALPN protocol on shared port 443.
 type TLSRule struct {
@@ -139,6 +139,8 @@ type activeSession struct {
 	domains     []string
 	tcpPorts    []int
 	udpPorts    []int
+	tcpBinds    []portBind
+	udpBinds    []portBind
 	tlsRoutes   []transport.TLSRoute
 	closers     []io.Closer
 	closed      chan struct{}
@@ -171,6 +173,8 @@ type Server struct {
 	defaultDomain      string
 	releaseRepo        string
 	ipv6ProvisionCmd   string
+	ipv6ReleaseCmd     string
+	ipv6ReleaseFn      func(context.Context, string) error
 	hostIPv6Fn         func() []string
 	ipv6Mu             sync.Mutex
 	caddyHTTPSAddr     string
@@ -211,6 +215,7 @@ func main() {
 	defaultDomain := flag.String("default-domain", "", "default wildcard domain for auto-assigned app subdomains (e.g. trytunnelgate.example.com)")
 	releaseRepo := flag.String("release-repo", defaultReleaseRepo, "GitHub owner/repo used by /install.sh and /install.ps1")
 	ipv6ProvisionCmd := flag.String("ipv6-provision-cmd", "", "optional helper script executed to attach a new secondary IPv6 address when all host IPv6s are busy on a requested port")
+	ipv6ReleaseCmd := flag.String("ipv6-release-cmd", "", "optional helper script executed to detach an unused secondary IPv6 address (receives the IPv6 address as $1)")
 	fwTCPSpec := flag.String("firewall-tcp-ports", "", "comma-separated pre-opened public TCP port ranges (e.g. 10000-32767)")
 	fwUDPSpec := flag.String("firewall-udp-ports", "", "comma-separated pre-opened public UDP port ranges (e.g. 10000-32767)")
 	tlsMuxAddr := flag.String("tls-mux-addr", "", "optional TLS SNI+ALPN multiplexer listen address (e.g. :443 or :9443); unmatched traffic splices to -caddy-https-addr")
@@ -244,6 +249,7 @@ func main() {
 	s.defaultDomain = normalizeHost(*defaultDomain)
 	s.releaseRepo = strings.TrimSpace(*releaseRepo)
 	s.ipv6ProvisionCmd = strings.TrimSpace(*ipv6ProvisionCmd)
+	s.ipv6ReleaseCmd = strings.TrimSpace(*ipv6ReleaseCmd)
 	s.anonDefaultEnabled = *allowAnonShare
 	s.caddyHTTPSAddr = strings.TrimSpace(*caddyHTTPSAddr)
 	s.caddyProxyProtocol = *caddyProxyProto
@@ -490,6 +496,7 @@ func (s *Server) controlRoutes() http.Handler {
 	mux.HandleFunc("PATCH /api/admin/settings", s.requireAdminCaller(s.handleAdminUpdateSettings))
 	mux.HandleFunc("GET /api/admin/ipv6", s.requireAdminCaller(s.handleAdminListIPv6))
 	mux.HandleFunc("POST /api/admin/ipv6", s.requireAdminCaller(s.handleAdminProvisionIPv6))
+	mux.HandleFunc("DELETE /api/admin/ipv6/{ip}", s.requireAdminCaller(s.handleAdminReleaseIPv6))
 
 	mux.HandleFunc("GET /api/me", s.requireApp(s.handleMe))
 	mux.HandleFunc("GET /api/me/config", s.requireApp(s.handleMeConfig))
@@ -607,6 +614,8 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 		domains:     domains,
 		tcpPorts:    tcpPorts,
 		udpPorts:    udpPorts,
+		tcpBinds:    tcpBinds,
+		udpBinds:    udpBinds,
 		tlsRoutes:   tlsRoutes,
 		closed:      make(chan struct{}),
 	}

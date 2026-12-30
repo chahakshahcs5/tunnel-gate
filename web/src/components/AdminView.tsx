@@ -66,6 +66,7 @@ export function AdminView({ currentUserId }: { currentUserId?: string }) {
     | { kind: 'suspendAdmin'; user: User }
     | { kind: 'deleteInvite'; invite: InviteRecord }
     | { kind: 'purgeInvites'; count: number }
+    | { kind: 'releaseIPv6'; ip: string }
   >(null)
   const [confirmBusy, setConfirmBusy] = useState(false)
 
@@ -373,11 +374,36 @@ export function AdminView({ currentUserId }: { currentUserId?: string }) {
               <div className="flex flex-wrap gap-1.5">
                 {ipv6Pool.addresses.length === 0 ? (
                   <span className="text-slate-400">No global IPv6 addresses detected on host.</span>
-                ) : ipv6Pool.addresses.map(ip => (
-                  <span key={ip} className="font-mono text-[11px] px-2 py-0.5 rounded-md bg-slate-50 border border-slate-200 text-slate-800">
-                    {ip}
-                  </span>
-                ))}
+                ) : ipv6Pool.addresses.map(ip => {
+                  const bound = (ipv6Pool.bindings || []).filter(b => b.bindIP === ip)
+                  const boundLabel = bound.length > 0
+                    ? Array.from(new Set(bound.map(b => `${b.appName}:${b.port}`))).join(', ')
+                    : ''
+                  return (
+                    <span
+                      key={ip}
+                      className="inline-flex items-center gap-1.5 font-mono text-[11px] px-2 py-0.5 rounded-md bg-slate-50 border border-slate-200 text-slate-800"
+                    >
+                      <span>{ip}</span>
+                      {boundLabel ? (
+                        <span className="font-sans text-[10px] px-1.5 py-0 rounded bg-emerald-50 text-emerald-700 border border-emerald-200">
+                          {boundLabel}
+                        </span>
+                      ) : ipv6Pool.releaseEnabled && ipv6Pool.addresses.length > 1 ? (
+                        <button
+                          type="button"
+                          disabled={ipv6Busy || confirmBusy}
+                          title={`Release ${ip}`}
+                          aria-label={`Release ${ip}`}
+                          onClick={() => setPendingConfirm({ kind: 'releaseIPv6', ip })}
+                          className="text-slate-400 hover:text-red-600 disabled:opacity-40 cursor-pointer"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      ) : null}
+                    </span>
+                  )
+                })}
               </div>
             </div>
           )}
@@ -1063,6 +1089,25 @@ export function AdminView({ currentUserId }: { currentUserId?: string }) {
             void api('/api/admin/invites?stale=true', { method: 'DELETE' })
               .then(() => { setPendingConfirm(null); setInvitePage(0); return Promise.all([loadInvites(), loadAudit()]) })
               .catch(err => { setError(err instanceof Error ? err.message : 'Cleanup failed'); setPendingConfirm(null) })
+              .finally(() => setConfirmBusy(false))
+          }}
+        />
+      )}
+
+      {pendingConfirm?.kind === 'releaseIPv6' && (
+        <ConfirmModal
+          title={`Release IPv6 "${pendingConfirm.ip}"?`}
+          description="Detaches this unused secondary IPv6 address from the host NIC and cloud provider. The primary IPv6 address is protected and cannot be removed."
+          confirmLabel="Release IPv6"
+          tone="warning"
+          busy={confirmBusy}
+          onCancel={() => setPendingConfirm(null)}
+          onConfirm={() => {
+            setConfirmBusy(true)
+            setError('')
+            void api(`/api/admin/ipv6/${encodeURIComponent(pendingConfirm.ip)}`, { method: 'DELETE' })
+              .then(() => { setPendingConfirm(null); return loadAll() })
+              .catch(err => { setError(err instanceof Error ? err.message : 'IPv6 release failed'); setPendingConfirm(null) })
               .finally(() => setConfirmBusy(false))
           }}
         />

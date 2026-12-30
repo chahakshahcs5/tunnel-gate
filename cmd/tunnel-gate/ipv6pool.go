@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"os/exec"
 	"sort"
 	"strings"
@@ -114,6 +115,68 @@ func provisionHostIPv6(ctx context.Context, cmdPath string) (string, error) {
 	return ipStr, nil
 }
 
+type ipv6Binding struct {
+	AppID   string `json:"appId"`
+	AppName string `json:"appName"`
+	Proto   string `json:"proto"`
+	Port    int    `json:"port"`
+	BindIP  string `json:"bindIP"`
+}
+
+// collectBindingsLocked gathers explicit BindIP port assignments from both
+// persisted app configs and live WebSocket session listeners (deduplicated).
+func (s *Server) collectBindingsLocked() []ipv6Binding {
+	seen := map[string]bool{}
+	var out []ipv6Binding
+	add := func(appID, appName, proto string, port int, rawIP string) {
+		canon, err := normalizeBindIP(rawIP)
+		if err != nil || canon == "" {
+			return
+		}
+		key := fmt.Sprintf("%s|%s|%d|%s", appID, proto, port, canon)
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		out = append(out, ipv6Binding{
+			AppID:   appID,
+			AppName: appName,
+			Proto:   proto,
+			Port:    port,
+			BindIP:  canon,
+		})
+	}
+	for _, a := range s.apps {
+		for _, r := range a.TCPPorts {
+			add(a.ID, a.Name, "tcp", r.Start, r.BindIP)
+		}
+		for _, r := range a.UDPPorts {
+			add(a.ID, a.Name, "udp", r.Start, r.BindIP)
+		}
+	}
+	for _, as := range s.sessions {
+		for _, b := range as.tcpBinds {
+			add(as.appID, as.appName, "tcp", b.Port, b.BindIP)
+		}
+		for _, b := range as.udpBinds {
+			add(as.appID, as.appName, "udp", b.Port, b.BindIP)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].BindIP != out[j].BindIP {
+			return out[i].BindIP < out[j].BindIP
+		}
+		if out[i].AppName != out[j].AppName {
+			return out[i].AppName < out[j].AppName
+		}
+		if out[i].Port != out[j].Port {
+			return out[i].Port < out[j].Port
+		}
+		return out[i].Proto < out[j].Proto
+	})
+	return out
+}
+
 func (s *Server) allocateBindIP(ctx context.Context, appID, proto string, port int, excludeList []string) (string, error) {
 	exclude := map[string]bool{}
 	for _, raw := range excludeList {
@@ -137,6 +200,20 @@ func (s *Server) allocateBindIP(ctx context.Context, appID, proto string, port i
 				out = append(out, a.UDPPorts...)
 			} else {
 				out = append(out, a.TCPPorts...)
+			}
+		}
+		for id, as := range s.sessions {
+			if id == appID {
+				continue
+			}
+			binds := as.tcpBinds
+			if proto == "udp" {
+				binds = as.udpBinds
+			}
+			for _, b := range binds {
+				if b.BindIP != "" {
+					out = append(out, PortRange{Start: b.Port, End: b.Port, BindIP: b.BindIP})
+				}
 			}
 		}
 		return out
@@ -215,31 +292,13 @@ func (s *Server) handleMeAllocateBindIP(w http.ResponseWriter, r *http.Request, 
 
 func (s *Server) handleAdminListIPv6(w http.ResponseWriter, _ *http.Request, _ caller) {
 	addrs := s.hostIPv6List()
-	type binding struct {
-		AppID   string `json:"appId"`
-		AppName string `json:"appName"`
-		Proto   string `json:"proto"`
-		Port    int    `json:"port"`
-		BindIP  string `json:"bindIP"`
-	}
 	s.mu.RLock()
-	var bindings []binding
-	for _, a := range s.apps {
-		for _, r := range a.TCPPorts {
-			if r.BindIP != "" {
-				bindings = append(bindings, binding{AppID: a.ID, AppName: a.Name, Proto: "tcp", Port: r.Start, BindIP: r.BindIP})
-			}
-		}
-		for _, r := range a.UDPPorts {
-			if r.BindIP != "" {
-				bindings = append(bindings, binding{AppID: a.ID, AppName: a.Name, Proto: "udp", Port: r.Start, BindIP: r.BindIP})
-			}
-		}
-	}
+	bindings := s.collectBindingsLocked()
 	s.mu.RUnlock()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"addresses":          addrs,
 		"provisionerEnabled": s.ipv6ProvisionCmd != "",
+		"releaseEnabled":     s.ipv6ReleaseCmd != "" || s.ipv6ReleaseFn != nil,
 		"bindings":           bindings,
 	})
 }
@@ -259,4 +318,95 @@ func (s *Server) handleAdminProvisionIPv6(w http.ResponseWriter, r *http.Request
 		Detail: "manual ip=" + ip,
 	})
 	writeJSON(w, http.StatusCreated, map[string]any{"ip": ip, "addresses": s.hostIPv6List()})
+}
+
+func releaseHostIPv6(ctx context.Context, cmdPath, ipStr string) error {
+	if strings.TrimSpace(cmdPath) == "" {
+		return errors.New("-ipv6-release-cmd is not configured")
+	}
+	runCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	_, err := exec.CommandContext(runCtx, cmdPath, ipStr).Output()
+	if err != nil {
+		if ee, ok := err.(*exec.ExitError); ok && len(ee.Stderr) > 0 {
+			return fmt.Errorf("ipv6 release failed: %s", strings.TrimSpace(string(ee.Stderr)))
+		}
+		return fmt.Errorf("ipv6 release failed: %w", err)
+	}
+	return nil
+}
+
+func (s *Server) handleAdminReleaseIPv6(w http.ResponseWriter, r *http.Request, c caller) {
+	raw := r.PathValue("ip")
+	if unesc, err := url.PathUnescape(raw); err == nil {
+		raw = unesc
+	}
+	addr, perr := netip.ParseAddr(strings.TrimPrefix(strings.TrimSuffix(strings.TrimSpace(raw), "]"), "["))
+	if perr != nil || !addr.Unmap().Is6() || !addr.Unmap().IsGlobalUnicast() || addr.Unmap().IsPrivate() || addr.Unmap().IsLinkLocalUnicast() || addr.Unmap().IsLoopback() {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid global IPv6 address"})
+		return
+	}
+	ipStr := addr.Unmap().String()
+
+	s.ipv6Mu.Lock()
+	defer s.ipv6Mu.Unlock()
+
+	s.mu.RLock()
+	for _, b := range s.collectBindingsLocked() {
+		if b.BindIP == ipStr {
+			s.mu.RUnlock()
+			writeJSON(w, http.StatusConflict, map[string]any{"error": fmt.Sprintf("IPv6 %s is currently bound by %s (%s:%d)", ipStr, b.AppName, b.Proto, b.Port)})
+			return
+		}
+	}
+	s.mu.RUnlock()
+
+	curAddrs := s.hostIPv6List()
+	attached := false
+	for _, cur := range curAddrs {
+		if cur == ipStr {
+			attached = true
+			break
+		}
+	}
+	if !attached {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": fmt.Sprintf("IPv6 %s is not attached to host", ipStr)})
+		return
+	}
+	if len(curAddrs) <= 1 {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": "cannot release the last remaining host IPv6 address"})
+		return
+	}
+
+	var err error
+	if s.ipv6ReleaseFn != nil {
+		err = s.ipv6ReleaseFn(r.Context(), ipStr)
+	} else {
+		err = releaseHostIPv6(r.Context(), s.ipv6ReleaseCmd, ipStr)
+	}
+	if err != nil {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
+		return
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		still := false
+		for _, cur := range s.hostIPv6List() {
+			if cur == ipStr {
+				still = true
+				break
+			}
+		}
+		if !still {
+			break
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
+	s.audit.record(AuditEvent{
+		Action: "ipv6.release",
+		Actor:  c.Actor,
+		Remote: clientIP(r),
+		Detail: "ip=" + ipStr,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"ip": ipStr, "addresses": s.hostIPv6List()})
 }

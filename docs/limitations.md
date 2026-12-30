@@ -55,9 +55,9 @@ Honest overview of technical, cloud-provider, and protocol limitations — along
 
 ## 5. Auth, Security & Operations
 
-- **No built-in OAuth/SSO yet:** v0.5.2 uses local SQLite accounts (`bcrypt` cost 10), invite codes, and `tg_pat_...` personal tokens. (Optional GitHub OAuth can be added later.)
+- **No built-in OAuth/SSO yet:** v0.5.3 uses local SQLite accounts (`bcrypt` cost 10), invite codes, and `tg_pat_...` personal tokens. (Optional GitHub OAuth can be added later.)
 - **Break-glass `admin_token`:** Kept on disk at `/etc/tunnel-gate/admin_token` (`0640`) for automated recovery/CLI; rotate it periodically and never embed it in client apps.
 - **SQLite single-writer:** `SetMaxOpenConns(1)` minimizes RAM and avoids `SQLITE_BUSY` on a 1 GB VM — ideal for hundreds of users/apps, not multi-node active-active clustering.
 - **Backups:** Back up `/var/lib/tunnel-gate/tunnel-gate.db` (and `/etc/tunnel-gate/admin_token` + `/etc/caddy/Caddyfile`) periodically; `sqlite3 tunnel-gate.db ".backup ..."` produces a consistent snapshot while running.
 - **Standardized ports denied for normal users:** Non-admin auto-allocations skip `<1024` and common service ports (`1433`, `1521`, `2049`, `2375-2376`, `3000`, `3306`, `3389`, `5060`, `5432`, `5900`, `6379`, `6443`, `7501`, `8080`, `8443`, `11211`, `18080`, `27017`). Only admins or apps with `allowSpecificPorts: true` may request specific ports.
-- **Self-hosted port binding:** Binding `:443` as non-root requires `AmbientCapabilities=CAP_NET_BIND_SERVICE` in systemd. If `-ipv6-provision-cmd` invokes `sudo`, omit `CapabilityBoundingSet=CAP_NET_BIND_SERVICE` (keeping `User=tunnelgate` and `AmbientCapabilities=CAP_NET_BIND_SERVICE`) because `CapabilityBoundingSet` blocks setuid `sudo` from switching gids or initializing `sudoers_audit`.
+- **Self-hosted port binding:** Binding `:443` as non-root requires `AmbientCapabilities=CAP_NET_BIND_SERVICE` in systemd. If `-ipv6-provision-cmd` or `-ipv6-release-cmd` invokes `sudo`, omit `CapabilityBoundingSet=CAP_NET_BIND_SERVICE` (keeping `User=tunnelgate` and `AmbientCapabilities=CAP_NET_BIND_SERVICE`) because `CapabilityBoundingSet` blocks setuid `sudo` from switching gids or initializing `sudoers_audit`.
