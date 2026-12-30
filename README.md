@@ -1,26 +1,32 @@
-# tunnel-gate
+# TunnelGate (`tunnel-gate`)
 
-Standalone, pure-Go multi-domain reverse tunnel gateway (HTTP, HTTPS, WebSockets, raw TCP, and UDP) built on `WebSocket + yamux` and paired with Caddy for automatic wildcard and on-demand Let's Encrypt TLS.
+Standalone, pure-Go multi-domain reverse tunnel gateway (HTTP, HTTPS, WebSockets, TLS SNI+ALPN on `:443`, raw TCP, and UDP) built on `WebSocket + yamux` and paired with Caddy for automatic wildcard and on-demand Let's Encrypt TLS.
 
-Includes a lightweight **embedded Web UI** (React + Tailwind compiled into the Go binary), **SQLite** state storage with automatic `apps.json` migration, **bcrypt** user accounts with invite-only signup, **personal API tokens** (`tg_pat_...`), per-user quotas, separate gateway vs. default app domains (`-default-domain`), and **dynamic random non-standardized port leasing** (`10000-32767`).
+Includes a crisp light-theme **embedded Web UI** (React + Tailwind compiled into the Go binary), **SQLite** state storage with automatic `apps.json` migration, **bcrypt** user accounts with invite-only signup, **personal API tokens** (`tg_pat_...`), per-user quotas, separate gateway vs. default app domains (`-default-domain`), **zero-port TLS SNI+ALPN multiplexing on `:443`**, **dual-stack IPv4 + IPv6**, and **dynamic random non-standardized port leasing** (`10000-32767`).
 
 Register any app from the Web UI or API, get an isolated `appId` + `secret`, and expose its domains and ports outbound via `tunnel-client` — no inbound home ports, no third-party tunnel SaaS, and zero manual Caddy edits when adding new domains.
 
+## Documentation
+
+- **[Architecture](docs/architecture.md)** — dual-stack IPv4/IPv6 Mermaid topology, TLS SNI+ALPN sequence diagram, wire protocol, security model
+- **[Usage Guide](docs/usage.md)** — step-by-step setup, HTTP/WS, Postgres 17 `:443`, `tunnel-client connect` (SSH / Postgres `<17` / MySQL), legacy ports, tokens, troubleshooting
+- **[Limitations & Trade-Offs](docs/limitations.md)** — IPv4 vs IPv6, verified OCI Free Tier `/80` limit, STARTTLS vs direct TLS, UDP-over-TCP, backups & operations
+- **Live LLM / Agent Docs:** `GET /llms.txt` (alias `/docs`) and `GET /openapi.json`
+
 ## Architecture
 
-See [docs/architecture.md](docs/architecture.md) for the full topology, wire protocol, multi-domain TLS flow, security model, and operational trade-offs.
+See [docs/architecture.md](docs/architecture.md) for the full dual-stack IPv4/IPv6 topology, TLS SNI+ALPN sequence diagrams, wire protocol, OCI IPv6 limits, security model, and operational notes.
 
-```
-Internet
-  ├─ HTTPS / WS (any registered domain) ──▶ Caddy (:80/:443, wildcard DNS-01 + On-Demand TLS)
-  │                                            ├── tunnel.<domain> ──▶ tunnel-gate (:7501)
-  │                                            └── everything else ──▶ tunnel-gate (:18080)
-  ├─ Raw TCP (registered ports) ─────────────────────────────────────▶ tunnel-gate (0.0.0.0:<port>)
-  └─ Raw UDP (registered ports) ─────────────────────────────────────▶ tunnel-gate (0.0.0.0:<port>)
-                                                                            ▲
-                                       WSS /connect (yamux, outbound-only)  │
-                                                                            ▼
-                                                           tunnel-client (Windows / Linux / macOS / Termux)
+```mermaid
+flowchart LR
+  C["Client (IPv4 / IPv6)"] -->|"TCP :443"| M["tunnel-gate TLS Mux\n(SNI + ALPN Peek)"]
+  M -->|"Matched tlsRoutes\n(Postgres 17, Redis TLS, tg-tcp)"| T["tunnel-client\n(Windows / Linux / macOS / Termux)"]
+  M -->|"HTTP / h2 / other + PROXY v1"| K["Caddy (:8443)\nDNS-01 + On-Demand TLS"]
+  K -->|"panel host"| A["tunnel-gate Control & UI (:7501)"]
+  K -->|"app domains"| P["tunnel-gate HTTP Proxy (:18080)"]
+  P -->|"yamux http"| T
+  C -->|"TCP/UDP :10000-32767"| R["Dual-Stack Raw Pool"]
+  R -->|"yamux tcp/udp"| T
 ```
 
 ## Server endpoints
@@ -68,13 +74,31 @@ Internet
 - `-default-domain` — default wildcard domain for auto-assigned app subdomains (separate from `-panel-host`, e.g. `trytunnelgate.example.com`)
 - `-allow-signup` — initial default for open signup without invite codes (`false` by default; toggleable in Admin UI)
 - `-firewall-tcp-ports` / `-firewall-udp-ports` — comma-separated pre-opened firewall port ranges (recommended: `10000-32767`, safely below Linux's `32768-60999` ephemeral range)
+- `-tls-mux-addr` — optional TLS SNI+ALPN mux listen address (e.g. `:443` or staging `:9443`; empty disables mux)
+- `-caddy-https-addr` — upstream Caddy HTTPS address for unmatched TLS traffic (default `127.0.0.1:8443`)
+- `-caddy-cert-dir` — read-only Caddy certificate directory for TLS `terminate` mode
+- `-caddy-proxy-protocol` — prepend HAProxy PROXY protocol v1 header when splicing to Caddy (default `true`, preserves real client IP)
 - `-audit-log` — fallback JSONL audit log path when `-db` is empty (rotates at 5 MiB)
 
-## Client CLI flags
+## Client CLI flags & subcommands
 - `-config <path>` — path to `tunnel-client.json`
 - `-reload-interval <dur>` — auto-reload polling interval (default `2s`; `0` disables)
 - `-whoami` — print this client's `/api/me` config, live stats, and firewall pool and exit
 - `-unregister` — call `DELETE /api/me` to remove this client's registration and exit
+- `tunnel-client connect --host <domain> [--port 443] [--alpn tg-tcp] [--listen 127.0.0.1:5432] [--insecure]` — wrap any legacy plaintext TCP client (SSH `ProxyCommand`, Postgres `<17`, MySQL) over port `443` via TLS SNI + ALPN
+
+### Zero-port TCP examples (`:443`)
+
+```bash
+# PostgreSQL 17+ directly (zero wrapper, zero random port!)
+psql "postgresql://USER:PASS@db-alice.example.com:443/DB?sslmode=require&sslnegotiation=direct"
+
+# OpenSSH over port 443 (works behind corporate firewalls)
+ssh -o ProxyCommand="tunnel-client connect --host ssh-alice.example.com --alpn tg-tcp" user@ssh-alice.example.com
+
+# Postgres <17 / MySQL / DBeaver local forward over port 443
+tunnel-client connect --host db-alice.example.com --alpn tg-tcp --listen 127.0.0.1:5432
+```
 
 ## Register an app
 

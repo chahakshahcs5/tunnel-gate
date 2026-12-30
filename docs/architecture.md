@@ -1,52 +1,128 @@
 # tunnel-gate Architecture
 
-`tunnel-gate` is a standalone, pure-Go multi-domain reverse tunnel gateway built on `WebSocket + yamux` and paired with **Caddy** for automatic wildcard and on-demand Let's Encrypt TLS. It lets multiple independent applications and hosts share one small public VPS without opening inbound ports on home networks, desktops, or mobile devices.
+`tunnel-gate` is a standalone, pure-Go multi-domain, multi-user reverse tunnel gateway built on **`WebSocket + yamux`**, paired with **Caddy** for automatic wildcard/on-demand Let's Encrypt TLS, an **embedded React Web UI**, **SQLite** storage, **TLS SNI + ALPN port-443 multiplexing**, and **dual-stack IPv4 + IPv6** support.
 
-## 1. End-to-End Topology
+It lets multiple unrelated apps and users share one small public VPS (even a 1 GB RAM Free Tier VM) with zero inbound ports on home networks, desktops, or Android devices.
 
+---
+
+## 1. End-to-End Topology (Dual-Stack IPv4 + IPv6)
+
+```mermaid
+flowchart TB
+  subgraph DNS["DNS Host (Cloudflare DNS-only — Proxy OFF)"]
+    R1["A + AAAA: panel host -> VPS IPv4/IPv6"]
+    R2["A + AAAA: default domain & *.default -> VPS IPv4/IPv6"]
+    R3["A + AAAA: custom app domains -> VPS IPv4/IPv6"]
+  end
+
+  subgraph Clients["Internet Clients"]
+    C1["Browser / API / WebSocket\n(IPv4 or IPv6)"]
+    C2["Postgres 17 / Redis TLS\n(direct TLS + SNI + ALPN on :443)"]
+    C3["Legacy SSH / Postgres <17 / MySQL\nvia tunnel-client connect (:443)"]
+    C4["Legacy Direct TCP/UDP\nGames, DNS, older DB URLs"]
+  end
+
+  subgraph VPS["Public VPS (1 GB RAM Linux VM — tunnel-gate ~15 MiB RSS)"]
+    MUX["tunnel-gate TLS Mux (:443 TCP, dual-stack)\nZero-copy ClientHello peek (SNI + ALPN)"]
+    CADDY["Caddy (:80 HTTP-01, :8443 HTTPS w/ PROXY protocol v1)\n• Wildcard DNS-01 certs\n• On-Demand TLS via /tls-ask\n• Strips CF-Connecting-IP"]
+    CTRL["tunnel-gate Control / Web UI / WSS\n(127.0.0.1:7501 + SQLite)"]
+    HPROXY["tunnel-gate HTTP Proxy\n(127.0.0.1:18080)"]
+    RAW["tunnel-gate Dual-Stack Raw Listeners\n(:10000-32767 TCP & UDP)"]
+  end
+
+  subgraph Hosts["Client Hosts (Zero Inbound Ports)"]
+    H1["tunnel-client #1 (e.g. phleet on Windows)\nHTTP + DB TCP/UDP"]
+    H2["tunnel-client #2 (any laptop / server)\nHTTPS + Postgres 17 + SSH"]
+  end
+
+  DNS -.-> Clients
+  C1 -->|"TCP :443 (h2 / http/1.1)"| MUX
+  C2 -->|"TCP :443 (ALPN postgresql/redis)"| MUX
+  C3 -->|"TCP :443 (ALPN tg-tcp)"| MUX
+  C4 -->|"TCP/UDP :10000-32767"| RAW
+
+  MUX -->|"Unmatched ALPN + PROXY v1\n(preserves real client IP)"| CADDY
+  MUX -->|"Matched tlsRoutes\n(terminate or passthrough)"| H2
+  CADDY -->|"panel host"| CTRL
+  CADDY -->|"all app domains"| HPROXY
+  HPROXY -->|"yamux kind=http"| H1
+  HPROXY -->|"yamux kind=http"| H2
+  RAW -->|"yamux kind=tcp/udp"| H1
+  RAW -->|"yamux kind=tcp/udp"| H2
+  H1 -.->|"outbound WSS /connect"| CTRL
+  H2 -.->|"outbound WSS /connect"| CTRL
 ```
-  Domain Registrar (e.g. DigitalPlat / Namecheap / Porkbun)
-    └─ NS delegated to DNS Host (e.g. Cloudflare DNS-only, proxy OFF)
-         • example.com, *.example.com   ──▶ <VPS_IP>   (app #1: e.g. phleet)
-         • tunnel.example.com           ──▶ <VPS_IP>   (tunnel-gate gateway)
-         • hello.com, *.hello.com       ──▶ <VPS_IP>   (app #2: independent)
 
-  ┌──────────────────── Public VPS (e.g. 1 GB Linux VM) ────────────────────┐
-  │                                                                         │
-  │  Caddy (:80, :443 TCP/UDP)                                              │
-  │   • Primary domain wildcard cert via DNS-01 (e.g. Cloudflare plugin)    │
-  │   • Any other registered domain: On-Demand TLS (HTTP-01)                │
-  │     gated by loopback GET 127.0.0.1:7501/tls-ask?domain=<host>          │
-  │   • Strips CF-Connecting-IP before proxying upstream                    │
-  │   ├── tunnel.example.com ──▶ tunnel-gate :7501                          │
-  │   └── all other domains  ──▶ tunnel-gate :18080                         │
-  │                                                                         │
-  │  tunnel-gate                                                            │
-  │   • :7501  (loopback) admin API (/api/apps), /tls-ask, WSS /connect     │
-  │   • :18080 (loopback) HTTP/1.1 + WebSocket vhost router by Host header  │
-  │   • 0.0.0.0:<tcpPort> dynamically bound for connected app TCP routes    │
-  │   • 0.0.0.0:<udpPort> dynamically bound for connected app UDP routes    │
-  └─────────────────────▲───────────────────────────────▲───────────────────┘
-                        │ WSS /connect + yamux (:443)   │ WSS /connect + yamux (:443)
-                        │ (outbound-only)               │ (outbound-only)
-             ┌──────────┴──────────┐         ┌──────────┴──────────┐
-             │ tunnel-client (#1)  │         │ tunnel-client (#2)  │
-             │ e.g. Windows/Linux  │         │ e.g. another host   │
-             │  • phleet / HTTP    │         │  • hello.com / HTTP │
-             │  • Postgres TCP     │         │  • Game UDP / TCP   │
-             └─────────────────────┘         └─────────────────────┘
+> **Why DNS-Only (Unproxied)?**
+> When a DNS provider's HTTP proxy (orange cloud) sits in front of the VPS, raw TCP/UDP and non-HTTP ALPN protocols are blocked, and body size / idle timeout caps apply. Keeping `A` + `AAAA` **DNS-only** (gray cloud) sends every packet directly to the VPS while still letting Caddy use the DNS API for wildcard DNS-01 certificate renewals.
+
+---
+
+## 2. How Multi-User, Multi-Service Sharing Works (Three Layers)
+
+Plain TCP/UDP carry **no hostname** on the wire, so two tenants cannot blindly share port `5432` or `22` on a single IPv4 address. `tunnel-gate` combines three complementary mechanisms so every client type works cleanly:
+
+| Traffic / Client | Mechanism | Port Needed? | Works on IPv4-only? | Client Wrapper? |
+|---|---|---|---|---|
+| **Websites / APIs / WebSockets** | HTTP `Host` header + TLS SNI on `:443` | No (`:443`) | Yes | No |
+| **Postgres 17+ (`sslnegotiation=direct`), Redis TLS (`rediss://`), custom TLS** | **TLS SNI + ALPN mux on `:443`** (`terminate` or `passthrough`) | **No (`:443`)** | **Yes** | **No** |
+| **Standard SSH, Postgres `<17`, MySQL, plaintext TCP** | `tunnel-client connect` wraps TCP in TLS + ALPN (`tg-tcp`) over `:443` | **No (`:443`)** | **Yes** | Yes (`tunnel-client connect`) |
+| **Legacy direct DB URLs, DNS (`:53`), game UDP** | Random non-standardized port pool (`10000-32767`, dual-stack IPv4/IPv6) | Yes (`1` per service) | Yes | No |
+| **Dedicated IPv6 (when tenancy allows)** | 1 unique IPv6 per app (`AAAA` record) binding native `:22` / `:5432` / `:53` | **No (native ports)** | No (IPv6-capable clients only) | No |
+
+### Verified IPv6 Notes (Oracle Cloud Infrastructure)
+
+- **Dual-stack (`A` + `AAAA`) works out of the box** on Free Tier VMs once VCN `/56`, subnet `/64`, route table `::/0 -> IGW`, NSG IPv6 + ICMPv6 (`type 2` Packet Too Big, `type 128` Echo Request), and VNIC primary IPv6 are enabled. `tunnel-gate` binds `:port` so Go accepts both IPv4 and IPv6 on every TCP/UDP listener.
+- **Individual secondary IPv6 vs. flexible `/80` CIDR blocks on OCI:**
+  - Every OCI VNIC allows **up to 32 individual secondary IPv6 addresses** directly on Free Tier.
+  - OCI also supports assigning contiguous **`/80`–`/128` IPv6 CIDR prefixes** (~281.5 trillion IPs for a `/80`) via `oci network vnic assign-ipv6 --cidr-prefix-length 80` — **however**, Free Tier tenancies default to **`ipv6-flexible-cidrs-allowed-count-per-vcn = 0`** (returning `LimitExceeded` until a service-limit increase is approved).
+  - Always keep IPv4 `A` records alongside `AAAA` so IPv4-only networks (offices, hotels, older ISPs, some CI runners) stay reachable.
+
+---
+
+## 3. TLS SNI + ALPN Multiplexing Flow (`-tls-mux-addr :443`)
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant C as Client (psql / ssh / browser)
+  participant M as tunnel-gate TLS Mux (:443)
+  participant K as Caddy (:8443)
+  participant T as tunnel-client (local host)
+  participant S as Local Service (127.0.0.1:5432)
+
+  C->>M: TCP connect + TLS ClientHello (SNI + ALPN)
+  Note over M: PeekClientHello reads record header<br/>without decrypting (<=16 KiB, 3s timeout)
+
+  alt Matches registered app tlsRoute (domain + non-HTTP ALPN)
+    opt mode == "terminate"
+      M-->>C: TLS ServerHello using Caddy's Let's Encrypt cert
+      Note over M: Decrypts outer TLS; verifies SNI/ALPN
+    end
+    M->>T: yamux OpenStream + StreamHeader{kind:"tls", host, alpn}
+    T->>S: Dial 127.0.0.1:<targetPort>
+    C<<->>S: Bidirectional byte bridge (plaintext if terminate, E2E TLS if passthrough)
+  else HTTP/1.1, h2, panel host, ACME, or unmatched ALPN
+    M->>K: PROXY TCP4/TCP6 <realClientIP> <dst> <sport> <dport>\r\n
+    M->>K: Replay exact ClientHello bytes
+    Note over K: Preserves real client IP in X-Forwarded-For
+    C<<->>K: Standard Caddy TLS + On-Demand TLS + HTTP/WS routing
+  end
 ```
 
-## 2. Why DNS-Only (Unproxied)?
+### Design Safety Details
+1. **Reserved ALPN protection:** `http/1.1`, `h2`, `h3`, `http/1.0`, and `acme-tls/1` cannot be registered in `tlsRoutes` — preventing tenants from hijacking web traffic or ACME validation.
+2. **Real client IP preservation:** Without HAProxy PROXY protocol v1, Caddy would see `127.0.0.1` for every visitor. `FormatProxyProtocolV1` sends the unwrapped real IPv4 or IPv6 source address to Caddy's built-in `proxy_protocol` listener wrapper (enabled only for `127.0.0.1/32`).
+3. **Zero-copy rollback / staged rollout:** `-tls-mux-addr` is empty by default. Deploy and verify on `:9443` first before moving Caddy to `127.0.0.1:8443` and switching `-tls-mux-addr` to `:443`.
+4. **Auto-reloaded certificates:** In `terminate` mode, `certStore` reads Caddy's `.crt`/`.key` directory read-only and caches certs keyed by file `mtime`, so Let's Encrypt renewals apply with zero restarts.
+5. **Two modes:**
+   - `terminate` — gateway terminates TLS with Caddy's trusted cert and forwards plaintext TCP over the authenticated `yamux` tunnel (ideal for Postgres 17 `sslnegotiation=direct`, Redis TLS, and `tunnel-client connect`).
+   - `passthrough` — gateway replays `ClientHello` and pipes raw encrypted bytes end-to-end (ideal when the backend manages its own TLS certificate).
 
-When a DNS host's reverse proxy (such as Cloudflare's orange cloud) sits in front of the VPS:
-- Only HTTP/HTTPS traffic passes through.
-- Request body limits (e.g. 100 MB) and idle timeouts apply.
-- Raw TCP (PostgreSQL, Redis, SSH) and UDP cannot reach your server.
+---
 
-Switching DNS records to **DNS-only** (gray cloud) keeps the DNS host strictly as a phonebook returning `<VPS_IP>`, so HTTP, HTTPS, WebSockets, raw TCP, and UDP all travel directly to the VPS — while the DNS-01 API still automates wildcard certificate renewal in Caddy.
-
-## 3. Wire Protocol & Stream Multiplexing
+## 4. Wire Protocol & Stream Framing
 
 Transport: one outbound WebSocket per client at `wss://<panel-host>/connect`, authenticated with:
 - `X-Tunnel-App: <app-id>`
@@ -54,54 +130,59 @@ Transport: one outbound WebSocket per client at `wss://<panel-host>/connect`, au
 
 `internal/transport.WSConn` adapts the binary WebSocket into a `net.Conn`, running `hashicorp/yamux` on top (15 s keepalives, 1 MiB stream window).
 
-### 3.1 Session registration
-After connecting, the client opens the first `yamux` stream and sends a length-prefixed JSON `ClientHello` declaring:
-- `http`: `[{ "domains": ["hello.com", "*.hello.com"], "target": "127.0.0.1:3000" }]`
-- `tcp`: `[{ "publicPort": 20001, "target": "127.0.0.1:20001" }]`
-- `udp`: `[{ "publicPort": 20501, "target": "127.0.0.1:20501" }]`
+### 4.1 Session Registration (`ClientHello` / `ServerAck`)
+After connecting, `tunnel-client` opens the first `yamux` stream and sends a length-prefixed JSON `ClientHello`:
+- `http`: `[{ "domains": ["app.example.com", "*.app.example.com"], "target": "127.0.0.1:3000" }]`
+- `tcp`: `[{ "publicPort": 24881, "target": "127.0.0.1:24881" }]`
+- `udp`: `[{ "publicPort": 24900, "target": "127.0.0.1:24900" }]`
+- `tls`: `[{ "domains": ["db-app.example.com"], "alpn": "postgresql", "mode": "terminate", "target": "127.0.0.1:5432" }]`
 
-`tunnel-gate` validates every domain and port against the app's persisted registration in `apps.json`. On success it replaces any stale session for the same `appId`, binds the requested TCP/UDP listeners, and replies with `ServerAck{ok: true}`. Disconnecting automatically closes all listeners for that app.
+`tunnel-gate` validates every domain, port, and `(domain, alpn)` pair against the app's persisted SQLite record. Disconnecting automatically tears down listeners and drops active TLS mux matches.
 
-### 3.2 Per-connection stream framing
-For every incoming HTTP request, TCP connection, or UDP peer session, `tunnel-gate` opens a new `yamux` stream and writes:
-
+### 4.2 Per-Connection Stream Framing
 ```
-[4-byte big-endian length][JSON StreamHeader{kind, host, port}]
+[4-byte big-endian length][JSON StreamHeader{kind, host, port, alpn}]
+```
+- **`http`**: `httputil.ReverseProxy` speaks HTTP/1.1 (streaming bodies, SSE, WebSocket upgrades) to the matched host.
+- **`tcp`**: raw byte bridge on dual-stack `:<publicPort>`.
+- **`udp`**: per-peer `net.UDPAddr` tracking (60 s idle expiry), datagrams framed as `[2-byte length][payload]`.
+- **`tls`**: SNI + ALPN routed over shared `:443` with zero port consumption.
+
+---
+
+## 5. Multi-Domain TLS & Separate Control Domain
+
+```mermaid
+flowchart LR
+  P["panelHost\n(e.g. tunnelgate.example.com)"] -->|"Dedicated HTTP-01 cert"| C1["Web UI / API / WSS /connect\n(Blocked from app registrations)"]
+  D["defaultDomain + *.defaultDomain\n(e.g. trytunnelgate.example.com)"] -->|"Wildcard DNS-01 cert"| C2["Auto-assigned <unique-name>.<defaultDomain>"]
+  X["custom domain\n(e.g. hello.com)"] -->|"On-Demand TLS via loopback /tls-ask"| C3["Allowed only if registered to enabled app"]
 ```
 
-- **`http`**: `httputil.ReverseProxy` dials the stream and speaks standard HTTP/1.1 (supporting streaming bodies, SSE, and WebSocket `101` upgrades natively). `tunnel-client` matches exact host first, then single-level wildcard (`*.domain.tld`), dials the local backend, and bridges raw bytes.
-- **`tcp`**: `tunnel-gate` accepts a raw TCP socket on `0.0.0.0:<publicPort>`, sends `StreamHeader{kind:"tcp", port}`, and bridges raw bytes directly to `tunnel-client`'s configured target.
-- **`udp`**: `tunnel-gate` tracks per-peer `net.UDPAddr` sessions (60 s idle expiry), opens one `yamux` stream per peer, and frames datagrams as `[2-byte big-endian length][payload]` in both directions.
+- `-panel-host` and its subdomains are **blocked** from app registrations so user apps cannot share cookies/origins with the gateway UI.
+- Omitting `domains` on creation automatically assigns `<unique-sanitized-name>.<default-domain>`.
 
-## 4. Multi-Domain TLS Flow
-
-1. **Primary domain wildcard** (e.g. `example.com` + `*.example.com`): Caddy obtains and renews a wildcard certificate via DNS-01 (no per-subdomain ACME rate limits).
-2. **Gateway domain** (e.g. `tunnel.example.com`): dedicated Caddy site block using automatic HTTP-01 TLS, routing directly to `127.0.0.1:7501`.
-3. **Any additional app domain** (e.g. `hello.com`, `api.hello.com`): handled by Caddy's `https://` catch-all block with `tls { on_demand }`. Before issuing a cert, Caddy calls `GET http://127.0.0.1:7501/tls-ask?domain=<host>`. Only domains registered to an enabled app return `200 OK`, preventing random scanners from exhausting Let's Encrypt rate limits.
-
-## 5. Subdomains vs Ports for Raw TCP/UDP
-
-- **HTTP/HTTPS/WebSockets** carry the hostname on the wire (`Host` header / TLS SNI), so unlimited domains share port `443`.
-- **Plain TCP (PostgreSQL, Redis, MySQL, SSH) and UDP** do **not** carry a hostname on the wire. DNS resolves the friendly hostname to `<VPS_IP>`, and the server only sees `<VPS_IP>:<port>`. Each exposed TCP/UDP service must therefore use a unique public port allocated to its app.
+---
 
 ## 6. Security Model & Multi-User Controls
 
 | Boundary | Control |
 |---|---|
-| Domain separation | `-panel-host` (gateway UI/API/WSS) and its subdomains are blocked from app registrations; auto-assigned apps use `<unique-name>.<default-domain>` (wildcard DNS-01 cert). |
-| User auth & sessions | Pure-Go SQLite (`modernc.org/sqlite`, `MaxOpenConns(1)` for minimal RAM), `bcrypt` cost 10, invite-only signup by default (`-allow-signup=false`), `HttpOnly`/`Secure`/`SameSite=Lax` session cookies with CSRF header verification (`X-Requested-With: tunnel-gate`), per-IP login rate limiting. |
-| Personal & admin tokens | Scoped `tg_pat_...` personal API tokens (stored SHA-256-hashed) enforce user ownership and quotas (`maxApps: 3`, `maxPorts: 3`, `maxCustomDomains: 2` default). Break-glass `/etc/tunnel-gate/admin_token` remains active for automation. |
+| Domain separation | `-panel-host` (gateway UI/API/WSS) and its subdomains are blocked from app registrations; auto-assigned apps use `<unique-name>.<default-domain>`. |
+| User auth & sessions | Pure-Go SQLite (`modernc.org/sqlite`, `MaxOpenConns(1)` for minimal RAM), `bcrypt` cost 10, invite-only signup by default (`-allow-signup=false`), `HttpOnly`/`Secure`/`SameSite=Lax` cookies with CSRF header check (`X-Requested-With: tunnel-gate`), per-IP login rate limiting. |
+| Personal & admin tokens | Scoped `tg_pat_...` tokens (SHA-256-hashed) enforce ownership and quotas (`maxApps: 3`, `maxPorts: 3`, `maxCustomDomains: 2` default). Break-glass `/etc/tunnel-gate/admin_token` stays active for automation. |
 | Port pool & standardized ports | Shared pool defaults to `10000-32767` (below Linux's `32768-60999` ephemeral range). Non-admin allocations pick a cryptographically random free port and skip privileged/standardized ports (`<1024`, DBs, SSH, DNS, `3000`, `8080`, etc.). Only admins / `allowSpecificPorts` apps may request pinned ports. |
+| TLS mux isolation | `validateHello` requires every `(domain, alpn)` pair in `ClientHello.TLS` to match the app's persisted `tlsRoutes`, blocks reserved HTTP/ACME ALPNs, and prevents two apps from registering the same `(domain, alpn)`. |
 | Client auth (`/connect`) | Per-app random secret stored only as a SHA-256 hash. Revoking/disabling an app immediately drops its live session and stops TLS renewals. |
-| Tenant isolation | `validateHello` rejects any domain or port range not explicitly assigned to that app; `checkConflictsLocked` prevents two apps from registering overlapping domains or ports; users receive `404` on other users' apps. |
 | On-Demand TLS gate | `/tls-ask` rejects non-loopback `RemoteAddr` and any request carrying `X-Forwarded-For` or `CF-Connecting-IP`. |
 | Header spoofing | Caddy strips `CF-Connecting-IP` on every site block before proxying upstream. |
-| Loopback control ports | `:7501` and `:18080` bind `127.0.0.1` only; only Caddy reaches them. |
-| Firewall defense-in-depth | Open only `:80/tcp`, `:443/tcp`, `:443/udp`, and the configured TCP/UDP tunnel port ranges in both the cloud security group/NSG and OS firewall (`firewalld`/`ufw`). |
+| Loopback control ports | `:7501`, `:18080`, and Caddy's `:8443` bind `127.0.0.1` only. |
 
-## 7. Trade-offs & Operational Notes
+---
 
-- **Tiny footprint:** `tunnel-gate` + `Caddy` typically add ~30–40 MB RAM total on a 1 GB VPS. On Oracle Linux 9, the default `crashkernel` boot arg reserves ~448 MB of RAM; removing it (if kdump isn't needed) frees nearly half the VM's memory.
-- **UDP transport:** length-prefixed UDP over a WebSocket/yamux TCP stream works through strict firewalls with zero extra client setup, but can experience head-of-line blocking under packet loss (fine for DNS/low-rate traffic; high-PPS gaming/VoIP may warrant a native QUIC/UDP transport).
-- **Client host availability:** `tunnel-gate` stays up 24/7 on the VPS; an individual app stays reachable as long as its own `tunnel-client` host is online. Run `tunnel-client` as a `systemd` unit (Linux) or `SYSTEM` scheduled task (Windows) for boot persistence.
-- **No third-party tunnel binary:** pure Go compiled locally avoids AV false positives occasionally triggered by prebuilt third-party reverse-proxy binaries on Windows.
+## 7. Operational Notes
+
+- **Footprint:** `tunnel-gate` `v0.4.0` (SQLite + embedded React SPA + TLS mux) uses ~15–20 MiB RSS on a 1 GB RAM VPS. Removing Oracle Linux's default `crashkernel=448M` boot parameter frees nearly half the VM's RAM if `kdump` isn't needed.
+- **Non-root `:443` bind:** When running `-tls-mux-addr :443` as user `tunnelgate`, add `AmbientCapabilities=CAP_NET_BIND_SERVICE` in `tunnel-gate.service`.
+- **LLM & Agent discovery:** `GET /llms.txt` (alias `/docs`) and `GET /openapi.json` serve live, tenant-free guidance including the Mermaid routing diagram and dynamic firewall pool examples.
+- **UDP transport:** length-prefixed UDP over WebSocket/yamux traverses strict firewalls with zero extra client setup; high-PPS gaming/VoIP may warrant a native QUIC/UDP transport later.

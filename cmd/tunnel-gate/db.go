@@ -141,6 +141,7 @@ func initSchema(db *sql.DB) error {
 			allow_self_ports INTEGER NOT NULL DEFAULT 0,
 			allow_specific_ports INTEGER NOT NULL DEFAULT 0,
 			max_self_ports INTEGER NOT NULL DEFAULT 0,
+			tls_routes_json TEXT NOT NULL DEFAULT '[]',
 			created_at INTEGER NOT NULL,
 			updated_at INTEGER NOT NULL
 		)`,
@@ -160,6 +161,10 @@ func initSchema(db *sql.DB) error {
 		if _, err := db.Exec(stmt); err != nil {
 			return err
 		}
+	}
+	// Additive column migrations for existing v0.3.x databases.
+	if _, err := db.Exec(`ALTER TABLE apps ADD COLUMN tls_routes_json TEXT NOT NULL DEFAULT '[]'`); err != nil && !strings.Contains(err.Error(), "duplicate column") {
+		return err
 	}
 	return nil
 }
@@ -257,7 +262,7 @@ func (s *Server) migrateLegacyAppsJSON(path string) error {
 }
 
 func (s *Server) loadAppsFromDB() error {
-	rows, err := s.db.Query(`SELECT id, owner_user_id, name, secret_hash, domains_json, tcp_ports_json, udp_ports_json, disabled, allow_self_domains, allow_self_ports, allow_specific_ports, max_self_ports, created_at, updated_at FROM apps`)
+	rows, err := s.db.Query(`SELECT id, owner_user_id, name, secret_hash, domains_json, tcp_ports_json, udp_ports_json, disabled, allow_self_domains, allow_self_ports, allow_specific_ports, max_self_ports, tls_routes_json, created_at, updated_at FROM apps`)
 	if err != nil {
 		return err
 	}
@@ -266,16 +271,17 @@ func (s *Server) loadAppsFromDB() error {
 	for rows.Next() {
 		var (
 			a                                       App
-			domJSON, tcpJSON, udpJSON               string
+			domJSON, tcpJSON, udpJSON, tlsJSON      string
 			disabled, selfDom, selfPort, specPort   int
 		)
 		if err := rows.Scan(&a.ID, &a.OwnerUserID, &a.Name, &a.SecretHash, &domJSON, &tcpJSON, &udpJSON,
-			&disabled, &selfDom, &selfPort, &specPort, &a.MaxSelfPorts, &a.CreatedAt, &a.UpdatedAt); err != nil {
+			&disabled, &selfDom, &selfPort, &specPort, &a.MaxSelfPorts, &tlsJSON, &a.CreatedAt, &a.UpdatedAt); err != nil {
 			return err
 		}
 		_ = json.Unmarshal([]byte(domJSON), &a.Domains)
 		_ = json.Unmarshal([]byte(tcpJSON), &a.TCPPorts)
 		_ = json.Unmarshal([]byte(udpJSON), &a.UDPPorts)
+		_ = json.Unmarshal([]byte(tlsJSON), &a.TLSRules)
 		a.Disabled = disabled != 0
 		a.AllowSelfDomains = selfDom != 0
 		a.AllowSelfPorts = selfPort != 0
@@ -302,9 +308,14 @@ func (s *Server) upsertAppDB(a App) error {
 	domJSON, _ := json.Marshal(nonNilStrings(a.Domains))
 	tcpJSON, _ := json.Marshal(nonNilRanges(a.TCPPorts))
 	udpJSON, _ := json.Marshal(nonNilRanges(a.UDPPorts))
+	tlsRules := a.TLSRules
+	if tlsRules == nil {
+		tlsRules = []TLSRule{}
+	}
+	tlsJSON, _ := json.Marshal(tlsRules)
 	_, err := s.db.Exec(`INSERT INTO apps
-		(id, owner_user_id, name, secret_hash, domains_json, tcp_ports_json, udp_ports_json, disabled, allow_self_domains, allow_self_ports, allow_specific_ports, max_self_ports, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		(id, owner_user_id, name, secret_hash, domains_json, tcp_ports_json, udp_ports_json, disabled, allow_self_domains, allow_self_ports, allow_specific_ports, max_self_ports, tls_routes_json, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			owner_user_id=excluded.owner_user_id,
 			name=excluded.name,
@@ -317,10 +328,11 @@ func (s *Server) upsertAppDB(a App) error {
 			allow_self_ports=excluded.allow_self_ports,
 			allow_specific_ports=excluded.allow_specific_ports,
 			max_self_ports=excluded.max_self_ports,
+			tls_routes_json=excluded.tls_routes_json,
 			updated_at=excluded.updated_at`,
 		a.ID, a.OwnerUserID, a.Name, a.SecretHash, string(domJSON), string(tcpJSON), string(udpJSON),
 		boolInt(a.Disabled), boolInt(a.AllowSelfDomains), boolInt(a.AllowSelfPorts), boolInt(a.AllowSpecificPorts),
-		a.MaxSelfPorts, a.CreatedAt, a.UpdatedAt)
+		a.MaxSelfPorts, string(tlsJSON), a.CreatedAt, a.UpdatedAt)
 	return err
 }
 

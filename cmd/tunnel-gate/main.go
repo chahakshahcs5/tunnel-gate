@@ -42,7 +42,14 @@ import (
 	"tunnel-gate/internal/transport"
 )
 
-const version = "0.3.0"
+const version = "0.4.0"
+
+// TLSRule authorizes an app to expose a hostname + ALPN protocol on shared port 443.
+type TLSRule struct {
+	Domain string `json:"domain"`
+	ALPN   string `json:"alpn"`
+	Mode   string `json:"mode,omitempty"` // "terminate" (default) or "passthrough"
+}
 
 type PortRange struct {
 	Start int `json:"start"`
@@ -58,10 +65,11 @@ type App struct {
 	OwnerUserID        string      `json:"ownerUserId,omitempty"`
 	Name               string      `json:"name"`
 	SecretHash       string      `json:"secretHash"`
-	Domains          []string    `json:"domains,omitempty"`
-	TCPPorts         []PortRange `json:"tcpPorts,omitempty"`
-	UDPPorts         []PortRange `json:"udpPorts,omitempty"`
-	Disabled         bool        `json:"disabled,omitempty"`
+	Domains            []string    `json:"domains,omitempty"`
+	TCPPorts           []PortRange `json:"tcpPorts,omitempty"`
+	UDPPorts           []PortRange `json:"udpPorts,omitempty"`
+	TLSRules           []TLSRule   `json:"tlsRoutes,omitempty"`
+	Disabled           bool        `json:"disabled,omitempty"`
 	AllowSelfDomains   bool        `json:"allowSelfDomains,omitempty"`
 	AllowSelfPorts     bool        `json:"allowSelfPorts,omitempty"`
 	AllowSpecificPorts bool        `json:"allowSpecificPorts,omitempty"`
@@ -83,11 +91,13 @@ type activeSession struct {
 	domains     []string
 	tcpPorts    []int
 	udpPorts    []int
+	tlsRoutes   []transport.TLSRoute
 	closers     []io.Closer
 	closed      chan struct{}
 
 	httpReqs atomic.Int64
 	tcpConns atomic.Int64
+	tlsConns atomic.Int64
 	udpPkts  atomic.Int64
 	bytesIn  atomic.Int64
 	bytesOut atomic.Int64
@@ -109,10 +119,13 @@ type Server struct {
 	httpAddr     string
 	dataPath     string
 	adminToken    string
-	reservedHost  string
-	defaultDomain string
-	fwTCP         []PortRange
-	fwUDP        []PortRange
+	reservedHost       string
+	defaultDomain      string
+	caddyHTTPSAddr     string
+	caddyProxyProtocol bool
+	certs              *certStore
+	fwTCP              []PortRange
+	fwUDP              []PortRange
 	startedAt    int64
 	db           *sql.DB
 	authLimiter  *ipRateLimiter
@@ -143,6 +156,10 @@ func main() {
 	defaultDomain := flag.String("default-domain", "", "default wildcard domain for auto-assigned app subdomains (e.g. trytunnelgate.example.com)")
 	fwTCPSpec := flag.String("firewall-tcp-ports", "", "comma-separated pre-opened public TCP port ranges (e.g. 10000-32767)")
 	fwUDPSpec := flag.String("firewall-udp-ports", "", "comma-separated pre-opened public UDP port ranges (e.g. 10000-32767)")
+	tlsMuxAddr := flag.String("tls-mux-addr", "", "optional TLS SNI+ALPN multiplexer listen address (e.g. :443 or :9443); unmatched traffic splices to -caddy-https-addr")
+	caddyHTTPSAddr := flag.String("caddy-https-addr", "127.0.0.1:8443", "upstream Caddy HTTPS address for unmatched TLS traffic when -tls-mux-addr is set")
+	caddyCertDir := flag.String("caddy-cert-dir", "/caddy/certificates/acme-v02.api.letsencrypt.org-directory", "read-only Caddy certificate directory for TLS terminate mode")
+	caddyProxyProto := flag.Bool("caddy-proxy-protocol", true, "prepend HAProxy PROXY protocol v1 header when splicing to Caddy")
 	auditPath := flag.String("audit-log", "", "JSONL audit log path (defaults to audit.jsonl beside -data)")
 	flag.Parse()
 
@@ -168,6 +185,9 @@ func main() {
 	}
 	s := newServer(*addr, *httpAddr, *dataPath, adminTok, *reservedHost, log)
 	s.defaultDomain = normalizeHost(*defaultDomain)
+	s.caddyHTTPSAddr = strings.TrimSpace(*caddyHTTPSAddr)
+	s.caddyProxyProtocol = *caddyProxyProto
+	s.certs = newCertStore(*caddyCertDir)
 	s.fwTCP = mergeRanges(fwTCP)
 	s.fwUDP = mergeRanges(fwUDP)
 	s.audit = newAuditLog(resolvedAudit)
@@ -207,7 +227,7 @@ func main() {
 		IdleTimeout:       120 * time.Second,
 	}
 
-	errCh := make(chan error, 2)
+	errCh := make(chan error, 3)
 	go func() {
 		log.Info("tunnel-gate control listening", "addr", s.addr, "apps", len(s.apps), "panelHost", s.reservedHost)
 		errCh <- ctrlSrv.ListenAndServe()
@@ -216,6 +236,18 @@ func main() {
 		log.Info("tunnel-gate http proxy listening", "addr", s.httpAddr)
 		errCh <- proxySrv.ListenAndServe()
 	}()
+	if strings.TrimSpace(*tlsMuxAddr) != "" {
+		muxLn, merr := net.Listen("tcp", strings.TrimSpace(*tlsMuxAddr))
+		if merr != nil {
+			log.Error("tls mux listen", "addr", *tlsMuxAddr, "err", merr)
+			os.Exit(1)
+		}
+		go func() {
+			log.Info("tunnel-gate tls SNI+ALPN mux listening", "addr", muxLn.Addr().String(), "caddy", s.caddyHTTPSAddr, "proxyProto", s.caddyProxyProtocol)
+			s.serveTLSMux(muxLn)
+			errCh <- errors.New("tls mux stopped")
+		}()
+	}
 	if err := <-errCh; err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Error("server stopped", "err", err)
 		os.Exit(1)
@@ -436,7 +468,7 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 		_ = sess.Close()
 		return
 	}
-	domains, tcpPorts, udpPorts, err := s.validateHello(app, hello)
+	domains, tcpPorts, udpPorts, tlsRoutes, err := s.validateHello(app, hello)
 	if err != nil {
 		_ = transport.WriteFrame(regStream, transport.ServerAck{OK: false, Error: err.Error()})
 		_ = regStream.Close()
@@ -474,10 +506,11 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 		domains:     domains,
 		tcpPorts:    tcpPorts,
 		udpPorts:    udpPorts,
+		tlsRoutes:   tlsRoutes,
 		closed:      make(chan struct{}),
 	}
 	for _, port := range tcpPorts {
-		ln, lerr := net.Listen("tcp", fmt.Sprintf("0.0.0.0:%d", port))
+		ln, lerr := net.Listen("tcp", fmt.Sprintf(":%d", port))
 		if lerr != nil {
 			as.closeAll()
 			_ = transport.WriteFrame(regStream, transport.ServerAck{OK: false, Error: fmt.Sprintf("tcp listen %d: %v", port, lerr)})
@@ -488,7 +521,7 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 		go s.serveTCPListener(as, port, ln)
 	}
 	for _, port := range udpPorts {
-		pc, uerr := net.ListenPacket("udp", fmt.Sprintf("0.0.0.0:%d", port))
+		pc, uerr := net.ListenPacket("udp", fmt.Sprintf(":%d", port))
 		if uerr != nil {
 			as.closeAll()
 			_ = transport.WriteFrame(regStream, transport.ServerAck{OK: false, Error: fmt.Sprintf("udp listen %d: %v", port, uerr)})
@@ -544,16 +577,16 @@ func (s *Server) dropSession(as *activeSession) {
 	}
 }
 
-func (s *Server) validateHello(app App, h transport.ClientHello) (domains []string, tcpPorts, udpPorts []int, err error) {
+func (s *Server) validateHello(app App, h transport.ClientHello) (domains []string, tcpPorts, udpPorts []int, tlsRoutes []transport.TLSRoute, err error) {
 	seenD := map[string]bool{}
 	for _, rt := range h.HTTP {
 		for _, raw := range rt.Domains {
 			d := normalizeHost(raw)
 			if d == "" || isBlockedGatewayHost(d, s.reservedHost) {
-				return nil, nil, nil, fmt.Errorf("domain %q is not permitted", raw)
+				return nil, nil, nil, nil, fmt.Errorf("domain %q is not permitted", raw)
 			}
 			if !domainListAllows(app.Domains, d) {
-				return nil, nil, nil, fmt.Errorf("domain %q is not registered for app %s", d, app.Name)
+				return nil, nil, nil, nil, fmt.Errorf("domain %q is not registered for app %s", d, app.Name)
 			}
 			if !seenD[d] {
 				seenD[d] = true
@@ -564,7 +597,7 @@ func (s *Server) validateHello(app App, h transport.ClientHello) (domains []stri
 	seenTCP := map[int]bool{}
 	for _, rt := range h.TCP {
 		if !portListAllows(app.TCPPorts, rt.PublicPort) {
-			return nil, nil, nil, fmt.Errorf("tcp port %d is not registered for app %s", rt.PublicPort, app.Name)
+			return nil, nil, nil, nil, fmt.Errorf("tcp port %d is not registered for app %s", rt.PublicPort, app.Name)
 		}
 		if !seenTCP[rt.PublicPort] {
 			seenTCP[rt.PublicPort] = true
@@ -574,14 +607,47 @@ func (s *Server) validateHello(app App, h transport.ClientHello) (domains []stri
 	seenUDP := map[int]bool{}
 	for _, rt := range h.UDP {
 		if !portListAllows(app.UDPPorts, rt.PublicPort) {
-			return nil, nil, nil, fmt.Errorf("udp port %d is not registered for app %s", rt.PublicPort, app.Name)
+			return nil, nil, nil, nil, fmt.Errorf("udp port %d is not registered for app %s", rt.PublicPort, app.Name)
 		}
 		if !seenUDP[rt.PublicPort] {
 			seenUDP[rt.PublicPort] = true
 			udpPorts = append(udpPorts, rt.PublicPort)
 		}
 	}
-	return domains, tcpPorts, udpPorts, nil
+	for _, rt := range h.TLS {
+		alpn := strings.ToLower(strings.TrimSpace(rt.ALPN))
+		if alpn == "" || reservedHTTPALPNs[alpn] {
+			return nil, nil, nil, nil, fmt.Errorf("tls route alpn %q is not permitted", rt.ALPN)
+		}
+		var cleanDoms []string
+		for _, raw := range rt.Domains {
+			d := normalizeHost(raw)
+			if d == "" || isBlockedGatewayHost(d, s.reservedHost) || !domainListAllows(app.Domains, d) {
+				return nil, nil, nil, nil, fmt.Errorf("tls route domain %q is not registered for app %s", raw, app.Name)
+			}
+			matchedRule := false
+			mode := ""
+			for _, rule := range app.TLSRules {
+				if strings.EqualFold(rule.ALPN, alpn) && domainListAllows([]string{rule.Domain}, d) {
+					matchedRule = true
+					mode = rule.Mode
+					break
+				}
+			}
+			if !matchedRule {
+				return nil, nil, nil, nil, fmt.Errorf("tls route %s (alpn=%s) is not authorized for app %s; add it to tlsRoutes first", d, alpn, app.Name)
+			}
+			cleanDoms = append(cleanDoms, d)
+			if mode == "" {
+				mode = "terminate"
+			}
+			tlsRoutes = append(tlsRoutes, transport.TLSRoute{Domains: []string{d}, ALPN: alpn, Mode: mode, Target: rt.Target})
+		}
+		if len(cleanDoms) == 0 {
+			return nil, nil, nil, nil, fmt.Errorf("tls route alpn %q has no domains", rt.ALPN)
+		}
+	}
+	return domains, tcpPorts, udpPorts, tlsRoutes, nil
 }
 
 func (s *Server) serveTCPListener(as *activeSession, port int, ln net.Listener) {
@@ -774,11 +840,12 @@ func (s *Server) authApp(appID, secret string) (App, error) {
 }
 
 type appInput struct {
-	Name               string   `json:"name"`
-	Domains            []string `json:"domains"`
-	TCPPorts           []string `json:"tcpPorts"`
-	UDPPorts           []string `json:"udpPorts"`
-	AllocateTCP        int      `json:"allocateTcp"`
+	Name               string    `json:"name"`
+	Domains            []string  `json:"domains"`
+	TCPPorts           []string  `json:"tcpPorts"`
+	UDPPorts           []string  `json:"udpPorts"`
+	TLSRules           []TLSRule `json:"tlsRoutes"`
+	AllocateTCP        int       `json:"allocateTcp"`
 	AllocateUDP        int      `json:"allocateUdp"`
 	Disabled           *bool    `json:"disabled"`
 	AllowSelfDomains   *bool    `json:"allowSelfDomains"`
@@ -857,6 +924,17 @@ func (s *Server) handleCreateApp(w http.ResponseWriter, r *http.Request, c calle
 	if err != nil {
 		writeJSON(w, 400, map[string]any{"error": "udpPorts: " + err.Error()})
 		return
+	}
+	tlsRules, err := normalizeTLSRules(in.TLSRules)
+	if err != nil {
+		writeJSON(w, 400, map[string]any{"error": err.Error()})
+		return
+	}
+	for _, rule := range tlsRules {
+		if !domainListAllows(domains, rule.Domain) {
+			writeJSON(w, 400, map[string]any{"error": fmt.Sprintf("tlsRoutes domain %q must be covered by app domains", rule.Domain)})
+			return
+		}
 	}
 	if in.AllocateTCP < 0 || in.AllocateTCP > 50 || in.AllocateUDP < 0 || in.AllocateUDP > 50 {
 		writeJSON(w, 400, map[string]any{"error": "allocateTcp and allocateUdp must be between 0 and 50"})
@@ -953,6 +1031,7 @@ func (s *Server) handleCreateApp(w http.ResponseWriter, r *http.Request, c calle
 		Domains:            domains,
 		TCPPorts:           tcpPorts,
 		UDPPorts:           udpPorts,
+		TLSRules:           tlsRules,
 		AllowSelfDomains:   allowSelfDomains,
 		AllowSelfPorts:     allowSelfPorts,
 		AllowSpecificPorts: allowSpecificPorts,
@@ -1057,6 +1136,36 @@ func (s *Server) handleUpdateApp(w http.ResponseWriter, r *http.Request, c calle
 			return
 		}
 		app.UDPPorts = udpPorts
+	}
+	if in.TLSRules != nil {
+		rules, rerr := normalizeTLSRules(in.TLSRules)
+		if rerr != nil {
+			s.mu.Unlock()
+			writeJSON(w, 400, map[string]any{"error": rerr.Error()})
+			return
+		}
+		for _, rule := range rules {
+			if !domainListAllows(app.Domains, rule.Domain) {
+				s.mu.Unlock()
+				writeJSON(w, 400, map[string]any{"error": fmt.Sprintf("tlsRoutes domain %q must be covered by app domains", rule.Domain)})
+				return
+			}
+		}
+		for oid, other := range s.apps {
+			if oid == id {
+				continue
+			}
+			for _, nr := range rules {
+				for _, or := range other.TLSRules {
+					if strings.EqualFold(nr.Domain, or.Domain) && strings.EqualFold(nr.ALPN, or.ALPN) {
+						s.mu.Unlock()
+						writeJSON(w, 409, map[string]any{"error": fmt.Sprintf("tls route %s (alpn=%s) is already assigned to %s", nr.Domain, nr.ALPN, other.Name)})
+						return
+					}
+				}
+			}
+		}
+		app.TLSRules = rules
 	}
 	wasDisabled := app.Disabled
 	if in.Disabled != nil {
@@ -1180,6 +1289,18 @@ func (s *Server) renderClientConfig(app App, secret string) map[string]any {
 	}
 	if len(udp) > 0 {
 		cfg["udp"] = udp
+	}
+	var tlsList []map[string]any
+	for _, rt := range app.TLSRules {
+		tlsList = append(tlsList, map[string]any{
+			"domains": []string{rt.Domain},
+			"alpn":    rt.ALPN,
+			"mode":    rt.Mode,
+			"target":  "127.0.0.1:5432",
+		})
+	}
+	if len(tlsList) > 0 {
+		cfg["tls"] = tlsList
 	}
 	return cfg
 }

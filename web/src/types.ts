@@ -3,6 +3,12 @@ export interface PortRange {
   end: number
 }
 
+export interface TLSRule {
+  domain: string
+  alpn: string
+  mode?: 'terminate' | 'passthrough'
+}
+
 export interface TunnelApp {
   id: string
   ownerUserId?: string
@@ -10,6 +16,7 @@ export interface TunnelApp {
   domains?: string[]
   tcpPorts?: PortRange[]
   udpPorts?: PortRange[]
+  tlsRoutes?: TLSRule[]
   disabled?: boolean
   allowSelfDomains?: boolean
   allowSelfPorts?: boolean
@@ -31,7 +38,9 @@ export interface SessionInfo {
   udpPorts?: number[]
   httpRequests: number
   tcpConns: number
+  tlsConns?: number
   udpPackets: number
+  tlsRoutes?: string[]
   bytesIn: number
   bytesOut: number
   lastError?: string
@@ -77,7 +86,9 @@ export interface Overview {
   customDomainsUsed: number
   httpRequests: number
   tcpConns: number
+  tlsConns?: number
   udpPackets: number
+  tlsRoutes?: string[]
   bytesIn: number
   bytesOut: number
   sessions?: SessionInfo[]

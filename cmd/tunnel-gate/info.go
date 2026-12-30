@@ -20,8 +20,10 @@ type sessionView struct {
 	Domains      []string `json:"domains,omitempty"`
 	TCPPorts     []int    `json:"tcpPorts,omitempty"`
 	UDPPorts     []int    `json:"udpPorts,omitempty"`
+	TLSRoutes    []string `json:"tlsRoutes,omitempty"`
 	HTTPRequests int64    `json:"httpRequests"`
 	TCPConns     int64    `json:"tcpConns"`
+	TLSConns     int64    `json:"tlsConns,omitempty"`
 	UDPPackets   int64    `json:"udpPackets"`
 	BytesIn      int64    `json:"bytesIn"`
 	BytesOut     int64    `json:"bytesOut"`
@@ -37,6 +39,10 @@ func (as *activeSession) view(now int64) sessionView {
 	if up < 0 {
 		up = 0
 	}
+	var tlsLabels []string
+	for _, rt := range as.tlsRoutes {
+		tlsLabels = append(tlsLabels, fmt.Sprintf("%s (%s/%s)", strings.Join(rt.Domains, ","), rt.ALPN, rt.Mode))
+	}
 	return sessionView{
 		AppID:        as.appID,
 		AppName:      as.appName,
@@ -46,8 +52,10 @@ func (as *activeSession) view(now int64) sessionView {
 		Domains:      append([]string(nil), as.domains...),
 		TCPPorts:     append([]int(nil), as.tcpPorts...),
 		UDPPorts:     append([]int(nil), as.udpPorts...),
+		TLSRoutes:    tlsLabels,
 		HTTPRequests: as.httpReqs.Load(),
 		TCPConns:     as.tcpConns.Load(),
+		TLSConns:     as.tlsConns.Load(),
 		UDPPackets:   as.udpPkts.Load(),
 		BytesIn:      as.bytesIn.Load(),
 		BytesOut:     as.bytesOut.Load(),

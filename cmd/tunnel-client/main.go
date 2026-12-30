@@ -35,6 +35,7 @@ type Config struct {
 	HTTP   []transport.HTTPRoute `json:"http,omitempty"`
 	TCP    []transport.PortRoute `json:"tcp,omitempty"`
 	UDP    []transport.PortRoute `json:"udp,omitempty"`
+	TLS    []transport.TLSRoute  `json:"tls,omitempty"`
 }
 
 func loadConfigFile(path string) (Config, string, error) {
@@ -76,6 +77,7 @@ func canonicalConfigKey(cfg Config) string {
 		HTTP:   httpRoutes,
 		TCP:    tcpRoutes,
 		UDP:    udpRoutes,
+		TLS:    cfg.TLS,
 	})
 	return string(b)
 }
@@ -119,6 +121,13 @@ func watchConfig(ctx context.Context, path string, interval time.Duration, initi
 }
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "connect" {
+		if err := runConnectCommand(os.Args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "tunnel-client connect: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
 	cfgPath := flag.String("config", "tunnel-client.json", "path to JSON config file")
 	reloadInterval := flag.Duration("reload-interval", 2*time.Second, "poll interval to reload config changes (0 disables)")
 	whoami := flag.Bool("whoami", false, "print this client's registered config, live session stats, and firewall pool from /api/me and exit")
@@ -242,7 +251,7 @@ func runOnce(ctx context.Context, cfg Config, log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	if err := transport.WriteFrame(reg, transport.ClientHello{HTTP: cfg.HTTP, TCP: cfg.TCP, UDP: cfg.UDP}); err != nil {
+	if err := transport.WriteFrame(reg, transport.ClientHello{HTTP: cfg.HTTP, TCP: cfg.TCP, UDP: cfg.UDP, TLS: cfg.TLS}); err != nil {
 		_ = reg.Close()
 		return err
 	}
@@ -255,7 +264,7 @@ func runOnce(ctx context.Context, cfg Config, log *slog.Logger) error {
 	if !ack.OK {
 		return errors.New("rejected: " + ack.Error)
 	}
-	log.Info("tunnel connected", "server", cfg.Server, "appId", cfg.AppID, "http", len(cfg.HTTP), "tcp", len(cfg.TCP), "udp", len(cfg.UDP))
+	log.Info("tunnel connected", "server", cfg.Server, "appId", cfg.AppID, "http", len(cfg.HTTP), "tcp", len(cfg.TCP), "udp", len(cfg.UDP), "tls", len(cfg.TLS))
 
 	for {
 		stream, err := sess.AcceptStream()
@@ -295,6 +304,17 @@ func handleStream(cfg Config, stream *yamux.Stream, log *slog.Logger) {
 		up, err := net.DialTimeout("tcp", target, 5*time.Second)
 		if err != nil {
 			log.Debug("tcp dial failed", "port", hdr.Port, "target", target, "err", err)
+			return
+		}
+		transport.Bridge(stream, up)
+	case "tls":
+		target := matchTLSTarget(cfg.TLS, hdr.Host, hdr.ALPN)
+		if target == "" {
+			return
+		}
+		up, err := net.DialTimeout("tcp", target, 5*time.Second)
+		if err != nil {
+			log.Debug("tls dial failed", "host", hdr.Host, "alpn", hdr.ALPN, "target", target, "err", err)
 			return
 		}
 		transport.Bridge(stream, up)
@@ -374,6 +394,34 @@ func matchPortTarget(routes []transport.PortRoute, port int) string {
 	for _, rt := range routes {
 		if rt.PublicPort == port {
 			return rt.Target
+		}
+	}
+	return ""
+}
+
+func matchTLSTarget(routes []transport.TLSRoute, host, alpn string) string {
+	h := normalizeHost(host)
+	a := strings.ToLower(strings.TrimSpace(alpn))
+	for pass := 0; pass < 2; pass++ {
+		for _, rt := range routes {
+			if a != "" && !strings.EqualFold(rt.ALPN, a) {
+				continue
+			}
+			for _, pat := range rt.Domains {
+				p := normalizeHost(pat)
+				if pass == 0 && p == h {
+					return rt.Target
+				}
+				if pass == 1 && strings.HasPrefix(p, "*.") {
+					suffix := p[1:]
+					if strings.HasSuffix(h, suffix) {
+						sub := strings.TrimSuffix(h, suffix)
+						if sub != "" && !strings.Contains(sub, ".") {
+							return rt.Target
+						}
+					}
+				}
+			}
 		}
 	}
 	return ""

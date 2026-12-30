@@ -29,10 +29,22 @@ type PortRoute struct {
 	Target     string `json:"target"`
 }
 
+// TLSRoute exposes a hostname + ALPN protocol over shared port 443 without
+// consuming a raw TCP port. Mode is "terminate" (gateway terminates TLS using
+// Caddy's certificate and forwards plaintext TCP) or "passthrough" (raw TLS
+// bytes forwarded untouched to the client target).
+type TLSRoute struct {
+	Domains []string `json:"domains"`
+	ALPN    string   `json:"alpn"`
+	Mode    string   `json:"mode,omitempty"`
+	Target  string   `json:"target"`
+}
+
 type ClientHello struct {
 	HTTP []HTTPRoute `json:"http,omitempty"`
 	TCP  []PortRoute `json:"tcp,omitempty"`
 	UDP  []PortRoute `json:"udp,omitempty"`
+	TLS  []TLSRoute  `json:"tls,omitempty"`
 }
 
 type ServerAck struct {
@@ -41,9 +53,10 @@ type ServerAck struct {
 }
 
 type StreamHeader struct {
-	Kind string `json:"kind"` // "http", "tcp", "udp"
+	Kind string `json:"kind"` // "http", "tcp", "udp", "tls"
 	Host string `json:"host,omitempty"`
 	Port int    `json:"port,omitempty"`
+	ALPN string `json:"alpn,omitempty"`
 }
 
 func YamuxConfig() *yamux.Config {

@@ -70,31 +70,31 @@ export function AdminView() {
     <div className="space-y-6">
       <div className="flex items-center justify-between">
         <div className="flex items-center gap-2">
-          <Shield className="w-4 h-4 text-emerald-400" />
-          <h2 className="text-lg font-semibold text-white">Admin Panel</h2>
+          <Shield className="w-4 h-4 text-emerald-600" />
+          <h2 className="text-lg font-semibold text-slate-900">Admin Panel</h2>
         </div>
-        <button type="button" onClick={() => void loadAll()} className="inline-flex items-center gap-1.5 text-xs text-slate-300 hover:text-white px-3 py-1.5 rounded-lg border border-slate-800 bg-slate-900 cursor-pointer">
+        <button type="button" onClick={() => void loadAll()} className="inline-flex items-center gap-1.5 text-xs text-slate-700 hover:text-slate-900 px-3 py-1.5 rounded-lg border border-slate-300 bg-white cursor-pointer">
           <RefreshCw className="w-3.5 h-3.5" /> Refresh
         </button>
       </div>
 
-      {error && <div className="rounded-xl bg-red-500/10 border border-red-500/30 px-4 py-2.5 text-xs text-red-300">{error}</div>}
+      {error && <div className="rounded-xl bg-red-50 border border-red-200 px-4 py-2.5 text-xs text-red-700">{error}</div>}
 
       {info && (
-        <div className="rounded-2xl bg-slate-900 border border-slate-800 p-5 space-y-3">
-          <h3 className="text-sm font-semibold text-white">Firewall Pool &amp; Capacity</h3>
+        <div className="rounded-2xl bg-white border border-slate-200 p-5 space-y-3 shadow-xs">
+          <h3 className="text-sm font-semibold text-slate-900">Firewall Pool &amp; Capacity</h3>
           <div className="grid sm:grid-cols-2 gap-3 text-xs">
-            <div className="rounded-xl bg-slate-950 border border-slate-800 p-3 space-y-1">
-              <div className="text-slate-400">TCP Pool: <span className="font-mono text-white">{info.firewallTcpPorts.join(', ') || 'none'}</span></div>
-              <div className="text-slate-400">Free TCP: <span className="font-mono text-emerald-300">{info.freeTcpPorts.join(', ') || 'none'}</span></div>
+            <div className="rounded-xl bg-slate-50 border border-slate-200 p-3 space-y-1">
+              <div className="text-slate-600">TCP Pool: <span className="font-mono text-slate-900">{info.firewallTcpPorts.join(', ') || 'none'}</span></div>
+              <div className="text-slate-600">Free TCP: <span className="font-mono text-emerald-700 font-medium">{info.freeTcpPorts.join(', ') || 'none'}</span></div>
             </div>
-            <div className="rounded-xl bg-slate-950 border border-slate-800 p-3 space-y-1">
-              <div className="text-slate-400">UDP Pool: <span className="font-mono text-white">{info.firewallUdpPorts.join(', ') || 'none'}</span></div>
-              <div className="text-slate-400">Free UDP: <span className="font-mono text-sky-300">{info.freeUdpPorts.join(', ') || 'none'}</span></div>
+            <div className="rounded-xl bg-slate-50 border border-slate-200 p-3 space-y-1">
+              <div className="text-slate-600">UDP Pool: <span className="font-mono text-slate-900">{info.firewallUdpPorts.join(', ') || 'none'}</span></div>
+              <div className="text-slate-600">Free UDP: <span className="font-mono text-sky-700 font-medium">{info.freeUdpPorts.join(', ') || 'none'}</span></div>
             </div>
           </div>
           {info.warnings && info.warnings.length > 0 && (
-            <div className="rounded-lg bg-amber-500/10 border border-amber-500/30 px-3 py-2 text-xs text-amber-200 space-y-1">
+            <div className="rounded-lg bg-amber-50 border border-amber-200 px-3 py-2 text-xs text-amber-800 space-y-1">
               {info.warnings.map(w => <div key={w}>{w}</div>)}
             </div>
           )}
@@ -102,9 +102,9 @@ export function AdminView() {
       )}
 
       {settings && (
-        <div className="rounded-2xl bg-slate-900 border border-slate-800 p-5 space-y-3">
-          <h3 className="text-sm font-semibold text-white">Signup &amp; Default Quotas</h3>
-          <div className="flex flex-wrap items-center gap-5 text-xs text-slate-300">
+        <div className="rounded-2xl bg-white border border-slate-200 p-5 space-y-3 shadow-xs">
+          <h3 className="text-sm font-semibold text-slate-900">Signup &amp; Default Quotas</h3>
+          <div className="flex flex-wrap items-center gap-5 text-xs text-slate-700">
             <label className="inline-flex items-center gap-2 cursor-pointer">
               <input
                 type="checkbox"
@@ -113,28 +113,28 @@ export function AdminView() {
               />
               Allow open signup (no invite required)
             </label>
-            <div>Default max apps: <span className="font-mono text-white">{settings.defaultMaxApps}</span></div>
-            <div>Default max ports: <span className="font-mono text-white">{settings.defaultMaxPorts}</span></div>
-            <div>Default max custom domains: <span className="font-mono text-white">{settings.defaultMaxCustomDomains}</span></div>
+            <div>Default max apps: <span className="font-mono text-slate-900 font-semibold">{settings.defaultMaxApps}</span></div>
+            <div>Default max ports: <span className="font-mono text-slate-900 font-semibold">{settings.defaultMaxPorts}</span></div>
+            <div>Default max custom domains: <span className="font-mono text-slate-900 font-semibold">{settings.defaultMaxCustomDomains}</span></div>
           </div>
         </div>
       )}
 
       <div className="grid lg:grid-cols-2 gap-4">
-        <div className="rounded-2xl bg-slate-900 border border-slate-800 p-5 space-y-3">
-          <h3 className="text-sm font-semibold text-white">Users ({users.length})</h3>
-          <div className="divide-y divide-slate-800 text-xs">
+        <div className="rounded-2xl bg-white border border-slate-200 p-5 space-y-3 shadow-xs">
+          <h3 className="text-sm font-semibold text-slate-900">Users ({users.length})</h3>
+          <div className="divide-y divide-slate-200 text-xs">
             {users.map(u => (
               <div key={u.id} className="py-2.5 flex items-center justify-between gap-2">
                 <div className="min-w-0">
                   <div className="flex items-center gap-2">
-                    <span className="font-medium text-white">{u.username}</span>
-                    <span className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${u.role === 'admin' ? 'bg-amber-500/15 text-amber-300' : 'bg-slate-800 text-slate-400'}`}>
+                    <span className="font-medium text-slate-900">{u.username}</span>
+                    <span className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${u.role === 'admin' ? 'bg-amber-50 text-amber-700 border border-amber-200' : 'bg-slate-100 text-slate-600'}`}>
                       {u.role}
                     </span>
-                    {u.disabled && <span className="px-1.5 py-0.5 rounded text-[10px] bg-red-500/20 text-red-300">disabled</span>}
+                    {u.disabled && <span className="px-1.5 py-0.5 rounded text-[10px] bg-red-50 text-red-700 border border-red-200">disabled</span>}
                   </div>
-                  <div className="text-slate-400 font-mono">
+                  <div className="text-slate-500 font-mono">
                     apps {u.appsUsed ?? 0}/{u.maxApps} · ports {u.portsUsed ?? 0}/{u.maxPorts} · custom {u.maxCustomDomains}
                   </div>
                 </div>
@@ -144,7 +144,7 @@ export function AdminView() {
                     method: 'PATCH',
                     body: JSON.stringify({ disabled: !u.disabled }),
                   }).then(loadAll)}
-                  className="px-2 py-1 rounded border border-slate-700 text-slate-300 hover:bg-slate-800 cursor-pointer"
+                  className="px-2.5 py-1 rounded border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer"
                 >
                   {u.disabled ? 'Enable' : 'Suspend'}
                 </button>
@@ -153,14 +153,14 @@ export function AdminView() {
           </div>
         </div>
 
-        <div className="rounded-2xl bg-slate-900 border border-slate-800 p-5 space-y-3">
-          <h3 className="text-sm font-semibold text-white">Invite Codes</h3>
+        <div className="rounded-2xl bg-white border border-slate-200 p-5 space-y-3 shadow-xs">
+          <h3 className="text-sm font-semibold text-slate-900">Invite Codes</h3>
           <form onSubmit={createInvite} className="flex flex-wrap gap-2">
             <input
               value={inviteLabel}
               onChange={e => setInviteLabel(e.target.value)}
               placeholder="Label (e.g. friend)"
-              className="flex-1 min-w-[140px] rounded-lg bg-slate-950 border border-slate-700 px-3 py-1.5 text-xs text-white placeholder-slate-500"
+              className="flex-1 min-w-[140px] rounded-lg bg-white border border-slate-300 px-3 py-1.5 text-xs text-slate-900 placeholder-slate-400"
             />
             <input
               type="number"
@@ -168,16 +168,16 @@ export function AdminView() {
               max={100}
               value={inviteUses}
               onChange={e => setInviteUses(Number(e.target.value) || 1)}
-              className="w-16 rounded-lg bg-slate-950 border border-slate-700 px-2 py-1.5 text-xs font-mono text-white"
+              className="w-16 rounded-lg bg-white border border-slate-300 px-2 py-1.5 text-xs font-mono text-slate-900"
             />
-            <button type="submit" className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 cursor-pointer">
+            <button type="submit" className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white cursor-pointer">
               <Plus className="w-3.5 h-3.5" /> Generate
             </button>
           </form>
 
           {newInviteCode && (
-            <div className="flex items-center gap-2 rounded-lg bg-slate-950 border border-emerald-500/30 px-3 py-2 text-xs">
-              <code className="flex-1 text-emerald-300">{newInviteCode}</code>
+            <div className="flex items-center gap-2 rounded-lg bg-emerald-50 border border-emerald-200 px-3 py-2 text-xs">
+              <code className="flex-1 text-emerald-800 font-medium">{newInviteCode}</code>
               <button
                 type="button"
                 onClick={() => {
@@ -185,26 +185,26 @@ export function AdminView() {
                   setCopied(true)
                   setTimeout(() => setCopied(false), 1500)
                 }}
-                className="text-slate-300 hover:text-white inline-flex items-center gap-1 cursor-pointer"
+                className="text-emerald-800 hover:text-emerald-950 inline-flex items-center gap-1 cursor-pointer"
               >
-                {copied ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />} Copy
+                {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />} Copy
               </button>
             </div>
           )}
 
-          <div className="divide-y divide-slate-800 text-xs">
+          <div className="divide-y divide-slate-200 text-xs">
             {invites.length === 0 ? (
-              <div className="py-2 text-slate-500">No active invites.</div>
+              <div className="py-2 text-slate-400">No active invites.</div>
             ) : invites.map(inv => (
               <div key={inv.id} className="py-2 flex items-center justify-between gap-2">
                 <div>
-                  <span className="text-white">{inv.label || inv.id}</span>
-                  <span className="text-slate-400 font-mono ml-2">uses {inv.uses}/{inv.maxUses}</span>
+                  <span className="text-slate-900">{inv.label || inv.id}</span>
+                  <span className="text-slate-500 font-mono ml-2">uses {inv.uses}/{inv.maxUses}</span>
                 </div>
                 <button
                   type="button"
                   onClick={() => void api(`/api/admin/invites/${inv.id}`, { method: 'DELETE' }).then(loadAll)}
-                  className="text-slate-400 hover:text-red-400 cursor-pointer"
+                  className="text-slate-400 hover:text-red-600 cursor-pointer"
                 >
                   <Trash2 className="w-3.5 h-3.5" />
                 </button>
@@ -214,18 +214,18 @@ export function AdminView() {
         </div>
       </div>
 
-      <div className="rounded-2xl bg-slate-900 border border-slate-800 p-5">
-        <h3 className="text-sm font-semibold text-white mb-3">Global Audit Log</h3>
-        <div className="divide-y divide-slate-800/80 text-xs max-h-96 overflow-y-auto">
+      <div className="rounded-2xl bg-white border border-slate-200 p-5 shadow-xs">
+        <h3 className="text-sm font-semibold text-slate-900 mb-3">Global Audit Log</h3>
+        <div className="divide-y divide-slate-200 text-xs max-h-96 overflow-y-auto">
           {events.map((ev, i) => (
             <div key={`${ev.ts}-${i}`} className="py-2 flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-2 min-w-0">
-                <span className="font-mono px-2 py-0.5 rounded bg-slate-950 border border-slate-800 text-slate-200">{ev.action}</span>
-                <span className="text-emerald-300 font-mono">{ev.actor}</span>
-                {ev.appName && <span className="text-slate-300">{ev.appName}</span>}
-                <span className="text-slate-400 truncate">{ev.detail}</span>
+                <span className="font-mono px-2 py-0.5 rounded bg-slate-100 border border-slate-200 text-slate-800">{ev.action}</span>
+                <span className="text-emerald-700 font-mono">{ev.actor}</span>
+                {ev.appName && <span className="text-slate-800 font-medium">{ev.appName}</span>}
+                <span className="text-slate-500 truncate">{ev.detail}</span>
               </div>
-              <span className="text-slate-500 font-mono">{formatTime(ev.ts)}</span>
+              <span className="text-slate-400 font-mono">{formatTime(ev.ts)}</span>
             </div>
           ))}
         </div>

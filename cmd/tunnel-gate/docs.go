@@ -60,13 +60,37 @@ Expose local HTTP/HTTPS/WebSocket apps, raw TCP services, and UDP ports without 
    - Any number of separate apps can run locally on 127.0.0.1:3000 simultaneously; each gets its own domain.
    - Your local target MUST speak HTTP (returning plain text without HTTP status headers produces 502 "malformed HTTP status code").
 
-2. **Raw TCP & UDP (databases, SSH, game servers, plain sockets):**
-   - Plain TCP/UDP carry NO hostname on the wire, so each exposed service needs a unique publicPort.
-   - publicPort (on the gateway) and target (on your machine) are independent: e.g. publicPort %d -> target 127.0.0.1:3000.
-   - Always check GET /api/info (admin) or GET /api/me (client with allowSelfPorts) for freeTcpPorts / freeUdpPorts before registering; never assume an example port is unassigned.
-   - Ports outside the gateway's firewall pool trigger a warning on POST/PATCH /api/apps (and are rejected with 400 on PATCH /api/me) until opened in the OS firewall and cloud security group.
+2. **Zero-Port Multi-Service Routing (TLS SNI + ALPN on :443):**
+   - Unlimited databases, Redis TLS, SSH, and custom TCP apps can share port 443 using SNI (hostname) + ALPN (protocol).
+   - Register routes on your app via tlsRoutes: [{"domain":"db-app.example.com","alpn":"postgresql","mode":"terminate"}] (terminate uses Caddy's trusted cert; passthrough leaves TLS end-to-end).
+   - Reserved HTTP ALPNs (http/1.1, h2, h3, acme-tls/1) are never hijacked; unmatched traffic splices untouched with PROXY protocol v1 to Caddy (preserving real client IP).
+   - Native direct-TLS clients: Postgres 17+ with ?sslmode=require&sslnegotiation=direct, Redis rediss://.
+   - Legacy plaintext clients (SSH, Postgres <17, MySQL): wrap with tunnel-client connect:
+     - OpenSSH ProxyCommand: ssh -o ProxyCommand="tunnel-client connect --host ssh-app.example.com --alpn tg-tcp" user@ssh-app.example.com
+     - Local TCP port: tunnel-client connect --host db-app.example.com --alpn tg-tcp --listen 127.0.0.1:5432
 
-3. **Authentication:**
+3. **Raw TCP & UDP (legacy direct clients, DNS, games):**
+   - Plain TCP/UDP carry NO hostname on the wire, so each exposed service needs a unique publicPort (or dedicated IPv6 address where supported).
+   - publicPort (on the gateway) and target (on your machine) are independent: e.g. publicPort %d -> target 127.0.0.1:3000.
+   - Non-admin accounts auto-lease random non-standardized ports via POST /api/me/ports (default free quota: 3 total).
+   - Ports outside the gateway's firewall pool trigger a warning on POST/PATCH /api/apps (and are rejected with 400 on PATCH /api/me) until opened in the OS firewall and cloud security group.
+   - IPv6 dual-stack (A + AAAA) is supported automatically by :port listeners. Note: on OCI Free Tier, individual secondary IPv6 addresses work (up to 32/VNIC), while flexible /80 VNIC CIDR prefixes require a tenancy limit increase (ipv6-flexible-cidrs-allowed-count-per-vcn).
+
+## Traffic Routing Diagram (Mermaid)
+
+` + "```mermaid" + `
+flowchart LR
+  C["Client (IPv4 or IPv6)"] -->|"TCP :443"| M["tunnel-gate TLS Mux (SNI + ALPN Peek)"]
+  M -->|"ALPN matches tlsRoutes (terminate/passthrough)"| Y["yamux stream kind=tls -> tunnel-client"]
+  M -->|"HTTP/h2/other + PROXY v1"| K["Caddy (:8443) DNS-01 / On-Demand TLS"]
+  K -->|"panel host"| A["tunnel-gate Control/UI (:7501)"]
+  K -->|"app domains"| P["tunnel-gate HTTP Proxy (:18080)"]
+  P -->|"yamux stream kind=http"| Y2["tunnel-client"]
+  C -->|"TCP/UDP :10000-32767"| R["Dual-Stack Raw Listeners"]
+  R -->|"yamux stream kind=tcp/udp"| Y2
+` + "```" + `
+
+4. **Authentication:**
    - **Web UI / Session cookie:** HttpOnly SameSite=Lax cookie (requires X-Requested-With: tunnel-gate on mutations).
    - **Personal API token (user or admin scoped):** Authorization: Bearer tg_pat_... (created in Web UI -> API & Docs).
    - **Break-glass Admin token:** Authorization: Bearer <admin-token>
@@ -197,6 +221,15 @@ func (s *Server) handleOpenAPI(w http.ResponseWriter, _ *http.Request) {
 						"end":   map[string]any{"type": "integer"},
 					},
 				},
+				"TLSRule": map[string]any{
+					"type": "object",
+					"required": []string{"domain", "alpn"},
+					"properties": map[string]any{
+						"domain": map[string]any{"type": "string", "example": "db-app.example.com"},
+						"alpn":   map[string]any{"type": "string", "example": "postgresql"},
+						"mode":   map[string]any{"type": "string", "enum": []string{"terminate", "passthrough"}, "default": "terminate"},
+					},
+				},
 				"App": map[string]any{
 					"type": "object",
 					"properties": map[string]any{
@@ -205,6 +238,7 @@ func (s *Server) handleOpenAPI(w http.ResponseWriter, _ *http.Request) {
 						"domains":          map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 						"tcpPorts":         map[string]any{"type": "array", "items": map[string]any{"$ref": "#/components/schemas/PortRange"}},
 						"udpPorts":         map[string]any{"type": "array", "items": map[string]any{"$ref": "#/components/schemas/PortRange"}},
+						"tlsRoutes":        map[string]any{"type": "array", "items": map[string]any{"$ref": "#/components/schemas/TLSRule"}},
 						"disabled":         map[string]any{"type": "boolean"},
 						"allowSelfDomains": map[string]any{"type": "boolean"},
 						"allowSelfPorts":   map[string]any{"type": "boolean"},
@@ -221,6 +255,7 @@ func (s *Server) handleOpenAPI(w http.ResponseWriter, _ *http.Request) {
 						"domains":          map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 						"tcpPorts":         map[string]any{"type": "array", "items": map[string]any{"type": "string", "example": tcpExRange}},
 						"udpPorts":         map[string]any{"type": "array", "items": map[string]any{"type": "string", "example": udpExRange}},
+						"tlsRoutes":        map[string]any{"type": "array", "items": map[string]any{"$ref": "#/components/schemas/TLSRule"}},
 						"disabled":         map[string]any{"type": "boolean"},
 						"allowSelfDomains": map[string]any{"type": "boolean"},
 						"allowSelfPorts":   map[string]any{"type": "boolean"},
