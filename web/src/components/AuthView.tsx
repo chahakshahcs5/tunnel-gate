@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from 'react'
 import { ArrowRight, Lock, ShieldCheck, Waypoints } from 'lucide-react'
 import { api } from '../api'
+import { ThemeToggle } from './ThemeToggle'
 import type { AuthState } from '../types'
 
 interface Props {
@@ -60,6 +61,7 @@ export function AuthView({ auth, onAuthenticated }: Props) {
           <div className="flex items-center gap-4 text-sm text-slate-600">
             <a href="/llms.txt" target="_blank" rel="noreferrer" className="hover:text-slate-900 transition">Docs / llms.txt</a>
             <a href="/openapi.json" target="_blank" rel="noreferrer" className="hover:text-slate-900 transition">OpenAPI</a>
+            <ThemeToggle />
           </div>
         </div>
       </header>

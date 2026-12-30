@@ -6,6 +6,7 @@ import { CreateTunnelModal } from './components/CreateTunnelModal'
 import { TunnelDetail } from './components/TunnelDetail'
 import { KeysDocsView } from './components/KeysDocsView'
 import { AdminView } from './components/AdminView'
+import { ThemeToggle } from './components/ThemeToggle'
 import type { AuthState, Overview, SessionInfo, TunnelApp } from './types'
 
 type Tab = 'tunnels' | 'keys' | 'admin'
@@ -119,7 +120,8 @@ export default function App() {
             </nav>
           </div>
 
-          <div className="flex items-center gap-3 text-xs">
+          <div className="flex items-center gap-2.5 text-xs">
+            <ThemeToggle />
             <span className="hidden sm:inline text-slate-600 font-medium">
               {auth.user?.username || 'admin'}
               {auth.isAdmin && <span className="ml-1.5 px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-700 font-semibold">admin</span>}
