@@ -139,6 +139,12 @@ export interface GatewaySettings {
   anonMaxTtlMinutes?: number
 }
 
+export interface IPv6PoolInfo {
+  addresses: string[]
+  provisionerEnabled: boolean
+  bindings?: { appId: string; appName: string; proto: string; port: number; bindIP: string }[]
+}
+
 export interface AuditEvent {
   ts: number
   action: string

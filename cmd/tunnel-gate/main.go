@@ -170,6 +170,9 @@ type Server struct {
 	reservedHost       string
 	defaultDomain      string
 	releaseRepo        string
+	ipv6ProvisionCmd   string
+	hostIPv6Fn         func() []string
+	ipv6Mu             sync.Mutex
 	caddyHTTPSAddr     string
 	caddyProxyProtocol bool
 	certs              *certStore
@@ -207,6 +210,7 @@ func main() {
 	reservedHost := flag.String("panel-host", "tunnel.example.com", "host served directly by tunnel-gate")
 	defaultDomain := flag.String("default-domain", "", "default wildcard domain for auto-assigned app subdomains (e.g. trytunnelgate.example.com)")
 	releaseRepo := flag.String("release-repo", defaultReleaseRepo, "GitHub owner/repo used by /install.sh and /install.ps1")
+	ipv6ProvisionCmd := flag.String("ipv6-provision-cmd", "", "optional helper script executed to attach a new secondary IPv6 address when all host IPv6s are busy on a requested port")
 	fwTCPSpec := flag.String("firewall-tcp-ports", "", "comma-separated pre-opened public TCP port ranges (e.g. 10000-32767)")
 	fwUDPSpec := flag.String("firewall-udp-ports", "", "comma-separated pre-opened public UDP port ranges (e.g. 10000-32767)")
 	tlsMuxAddr := flag.String("tls-mux-addr", "", "optional TLS SNI+ALPN multiplexer listen address (e.g. :443 or :9443); unmatched traffic splices to -caddy-https-addr")
@@ -239,6 +243,7 @@ func main() {
 	s := newServer(*addr, *httpAddr, *dataPath, adminTok, *reservedHost, log)
 	s.defaultDomain = normalizeHost(*defaultDomain)
 	s.releaseRepo = strings.TrimSpace(*releaseRepo)
+	s.ipv6ProvisionCmd = strings.TrimSpace(*ipv6ProvisionCmd)
 	s.anonDefaultEnabled = *allowAnonShare
 	s.caddyHTTPSAddr = strings.TrimSpace(*caddyHTTPSAddr)
 	s.caddyProxyProtocol = *caddyProxyProto
@@ -483,6 +488,8 @@ func (s *Server) controlRoutes() http.Handler {
 	mux.HandleFunc("DELETE /api/admin/invites/{id}", s.requireAdminCaller(s.handleAdminDeleteInvite))
 	mux.HandleFunc("GET /api/admin/settings", s.requireAdminCaller(s.handleAdminGetSettings))
 	mux.HandleFunc("PATCH /api/admin/settings", s.requireAdminCaller(s.handleAdminUpdateSettings))
+	mux.HandleFunc("GET /api/admin/ipv6", s.requireAdminCaller(s.handleAdminListIPv6))
+	mux.HandleFunc("POST /api/admin/ipv6", s.requireAdminCaller(s.handleAdminProvisionIPv6))
 
 	mux.HandleFunc("GET /api/me", s.requireApp(s.handleMe))
 	mux.HandleFunc("GET /api/me/config", s.requireApp(s.handleMeConfig))
@@ -490,6 +497,7 @@ func (s *Server) controlRoutes() http.Handler {
 	mux.HandleFunc("PATCH /api/me", s.requireApp(s.handleMePatch))
 	mux.HandleFunc("PATCH /api/me/domains", s.requireApp(s.handleMeDomains))
 	mux.HandleFunc("POST /api/me/ports", s.requireApp(s.handleMeAllocatePort))
+	mux.HandleFunc("POST /api/me/bind-ip", s.requireApp(s.handleMeAllocateBindIP))
 	mux.HandleFunc("DELETE /api/me/ports/{proto}/{port}", s.requireApp(s.handleMeReleasePort))
 	mux.HandleFunc("DELETE /api/me", s.requireApp(s.handleMeDelete))
 

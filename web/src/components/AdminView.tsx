@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState, type FormEvent } from 'react'
 import { ArrowDown, ArrowUp, Check, Copy, Download, Plus, RefreshCw, Search, Shield, Ticket, Trash2, X } from 'lucide-react'
 import { api, formatTime } from '../api'
 import { ConfirmModal } from './ConfirmModal'
-import type { AuditEvent, GatewayInfo, GatewaySettings, InviteRecord, TunnelApp, User } from '../types'
+import type { AuditEvent, GatewayInfo, GatewaySettings, IPv6PoolInfo, InviteRecord, TunnelApp, User } from '../types'
 
 interface AuditResponse {
   events: AuditEvent[]
@@ -18,6 +18,8 @@ interface InvitesResponse {
 
 export function AdminView({ currentUserId }: { currentUserId?: string }) {
   const [info, setInfo] = useState<GatewayInfo | null>(null)
+  const [ipv6Pool, setIpv6Pool] = useState<IPv6PoolInfo | null>(null)
+  const [ipv6Busy, setIpv6Busy] = useState(false)
   const [users, setUsers] = useState<User[]>([])
   const [apps, setApps] = useState<TunnelApp[]>([])
   const [invites, setInvites] = useState<InviteRecord[]>([])
@@ -97,16 +99,18 @@ export function AdminView({ currentUserId }: { currentUserId?: string }) {
   async function loadAll() {
     setError('')
     try {
-      const [i, u, ap, st] = await Promise.all([
+      const [i, u, ap, st, v6] = await Promise.all([
         api<GatewayInfo>('/api/info'),
         api<{ users: User[] }>('/api/admin/users'),
         api<{ apps: TunnelApp[] }>('/api/apps'),
         api<{ settings: GatewaySettings }>('/api/admin/settings'),
+        api<IPv6PoolInfo>('/api/admin/ipv6'),
       ])
       setInfo(i)
       setUsers(u.users || [])
       setApps((ap.apps || []).sort((a, b) => a.name.localeCompare(b.name)))
       setSettings(st.settings)
+      setIpv6Pool(v6)
       setSettingsDraft({
         defaultMaxApps: st.settings.defaultMaxApps < 0 ? '' : String(st.settings.defaultMaxApps),
         defaultUnlimitedApps: st.settings.defaultMaxApps < 0,
@@ -337,6 +341,44 @@ export function AdminView({ currentUserId }: { currentUserId?: string }) {
           {info.warnings && info.warnings.length > 0 && (
             <div className="rounded-lg bg-amber-50 border border-amber-200 px-3 py-2 text-xs text-amber-800 space-y-1">
               {info.warnings.map(w => <div key={w}>{w}</div>)}
+            </div>
+          )}
+          {ipv6Pool && (
+            <div className="pt-3 border-t border-slate-200 space-y-2 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="text-slate-700 font-medium">
+                  Host IPv6 Pool <span className="font-mono text-slate-500">({ipv6Pool.addresses.length})</span>
+                  <span className="ml-2 text-[11px] font-normal text-slate-500">
+                    Used automatically when multiple services share the same port (e.g. :53)
+                  </span>
+                </div>
+                {ipv6Pool.provisionerEnabled && (
+                  <button
+                    type="button"
+                    disabled={ipv6Busy}
+                    onClick={() => {
+                      setIpv6Busy(true)
+                      setError('')
+                      void api<{ ip: string; addresses: string[] }>('/api/admin/ipv6', { method: 'POST' })
+                        .then(() => loadAll())
+                        .catch(err => setError(err instanceof Error ? err.message : 'IPv6 allocation failed'))
+                        .finally(() => setIpv6Busy(false))
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white cursor-pointer"
+                  >
+                    <Plus className="w-3 h-3" /> {ipv6Busy ? 'Allocating...' : 'Allocate IPv6'}
+                  </button>
+                )}
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {ipv6Pool.addresses.length === 0 ? (
+                  <span className="text-slate-400">No global IPv6 addresses detected on host.</span>
+                ) : ipv6Pool.addresses.map(ip => (
+                  <span key={ip} className="font-mono text-[11px] px-2 py-0.5 rounded-md bg-slate-50 border border-slate-200 text-slate-800">
+                    {ip}
+                  </span>
+                ))}
+              </div>
             </div>
           )}
         </div>
