@@ -17,6 +17,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -41,7 +42,7 @@ import (
 	"tunnel-gate/internal/transport"
 )
 
-const version = "0.2.0"
+const version = "0.3.0"
 
 type PortRange struct {
 	Start int `json:"start"`
@@ -53,8 +54,9 @@ func (r PortRange) Contains(p int) bool {
 }
 
 type App struct {
-	ID               string      `json:"id"`
-	Name             string      `json:"name"`
+	ID                 string      `json:"id"`
+	OwnerUserID        string      `json:"ownerUserId,omitempty"`
+	Name               string      `json:"name"`
 	SecretHash       string      `json:"secretHash"`
 	Domains          []string    `json:"domains,omitempty"`
 	TCPPorts         []PortRange `json:"tcpPorts,omitempty"`
@@ -112,6 +114,8 @@ type Server struct {
 	fwTCP         []PortRange
 	fwUDP        []PortRange
 	startedAt    int64
+	db           *sql.DB
+	authLimiter  *ipRateLimiter
 	audit        *auditLog
 	log          *slog.Logger
 
@@ -131,7 +135,9 @@ type Server struct {
 func main() {
 	addr := flag.String("addr", "127.0.0.1:7501", "control/admin/ws listen address (keep on loopback)")
 	httpAddr := flag.String("http-addr", "127.0.0.1:18080", "HTTP vhost proxy listen address (Caddy forwards here)")
-	dataPath := flag.String("data", "/var/lib/tunnel-gate/apps.json", "JSON store path")
+	dataPath := flag.String("data", "/var/lib/tunnel-gate/apps.json", "legacy JSON store path (auto-imported into SQLite on first boot)")
+	dbPath := flag.String("db", "/var/lib/tunnel-gate/tunnel-gate.db", "SQLite database path (empty to disable DB and use JSON only)")
+	allowSignup := flag.Bool("allow-signup", false, "allow open user signup without invite codes (initial default; changeable in Admin UI)")
 	adminTokenFile := flag.String("admin-token-file", "/etc/tunnel-gate/admin_token", "admin bearer token file")
 	reservedHost := flag.String("panel-host", "tunnel.example.com", "host served directly by tunnel-gate")
 	defaultDomain := flag.String("default-domain", "", "default wildcard domain for auto-assigned app subdomains (e.g. trytunnelgate.example.com)")
@@ -165,7 +171,25 @@ func main() {
 	s.fwTCP = mergeRanges(fwTCP)
 	s.fwUDP = mergeRanges(fwUDP)
 	s.audit = newAuditLog(resolvedAudit)
-	if err := s.load(); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if strings.TrimSpace(*dbPath) != "" {
+		db, derr := openDB(strings.TrimSpace(*dbPath))
+		if derr != nil {
+			log.Error("open sqlite db", "path", *dbPath, "err", derr)
+			os.Exit(1)
+		}
+		defer db.Close()
+		if aerr := s.attachDB(db, *dataPath, *allowSignup); aerr != nil {
+			log.Error("init sqlite store", "err", aerr)
+			os.Exit(1)
+		}
+		go func() {
+			t := time.NewTicker(1 * time.Hour)
+			defer t.Stop()
+			for range t.C {
+				s.cleanupExpiredSessions()
+			}
+		}()
+	} else if err := s.load(); err != nil && !errors.Is(err, os.ErrNotExist) {
 		log.Error("load state", "err", err)
 		os.Exit(1)
 	}
@@ -206,6 +230,7 @@ func newServer(addr, httpAddr, dataPath, adminToken, reservedHost string, log *s
 		adminToken:   adminToken,
 		reservedHost: normalizeHost(reservedHost),
 		startedAt:    time.Now().Unix(),
+		authLimiter:  newIPRateLimiter(12, time.Minute),
 		audit:        newAuditLog(""),
 		log:          log,
 		apps:         map[string]App{},
@@ -322,6 +347,27 @@ func (s *Server) controlRoutes() http.Handler {
 	mux.HandleFunc("GET /docs", s.handleLLMsTxt)
 	mux.HandleFunc("GET /openapi.json", s.handleOpenAPI)
 
+	mux.HandleFunc("GET /api/auth/me", s.handleAuthMe)
+	mux.HandleFunc("POST /api/auth/setup", s.handleAuthSetup)
+	mux.HandleFunc("POST /api/auth/login", s.handleAuthLogin)
+	mux.HandleFunc("POST /api/auth/logout", s.handleAuthLogout)
+	mux.HandleFunc("POST /api/auth/signup", s.handleAuthSignup)
+
+	mux.HandleFunc("GET /api/overview", s.requireAuth(s.handleOverview))
+	mux.HandleFunc("GET /api/tokens", s.requireAuth(s.handleListTokens))
+	mux.HandleFunc("POST /api/tokens", s.requireAuth(s.handleCreateToken))
+	mux.HandleFunc("DELETE /api/tokens/{id}", s.requireAuth(s.handleDeleteToken))
+
+	mux.HandleFunc("GET /api/admin/users", s.requireAdminCaller(s.handleAdminListUsers))
+	mux.HandleFunc("POST /api/admin/users", s.requireAdminCaller(s.handleAdminCreateUser))
+	mux.HandleFunc("PATCH /api/admin/users/{id}", s.requireAdminCaller(s.handleAdminUpdateUser))
+	mux.HandleFunc("DELETE /api/admin/users/{id}", s.requireAdminCaller(s.handleAdminDeleteUser))
+	mux.HandleFunc("GET /api/admin/invites", s.requireAdminCaller(s.handleAdminListInvites))
+	mux.HandleFunc("POST /api/admin/invites", s.requireAdminCaller(s.handleAdminCreateInvite))
+	mux.HandleFunc("DELETE /api/admin/invites/{id}", s.requireAdminCaller(s.handleAdminDeleteInvite))
+	mux.HandleFunc("GET /api/admin/settings", s.requireAdminCaller(s.handleAdminGetSettings))
+	mux.HandleFunc("PATCH /api/admin/settings", s.requireAdminCaller(s.handleAdminUpdateSettings))
+
 	mux.HandleFunc("GET /api/me", s.requireApp(s.handleMe))
 	mux.HandleFunc("GET /api/me/config", s.requireApp(s.handleMeConfig))
 	mux.HandleFunc("GET /api/me/events", s.requireApp(s.handleMeEvents))
@@ -336,29 +382,18 @@ func (s *Server) controlRoutes() http.Handler {
 	mux.HandleFunc("GET /api/audit", s.requireAdmin(s.handleAudit))
 	mux.HandleFunc("GET /metrics", s.requireAdmin(s.handleMetrics))
 
-	mux.HandleFunc("GET /api/apps", s.requireAdmin(s.handleListApps))
-	mux.HandleFunc("POST /api/apps", s.requireAdmin(s.handleCreateApp))
-	mux.HandleFunc("GET /api/apps/{id}", s.requireAdmin(s.handleGetApp))
-	mux.HandleFunc("PATCH /api/apps/{id}", s.requireAdmin(s.handleUpdateApp))
-	mux.HandleFunc("DELETE /api/apps/{id}", s.requireAdmin(s.handleDeleteApp))
-	mux.HandleFunc("POST /api/apps/{id}/rotate-secret", s.requireAdmin(s.handleRotateSecret))
-	mux.HandleFunc("POST /api/apps/{id}/disconnect", s.requireAdmin(s.handleDisconnectApp))
+	mux.HandleFunc("GET /api/apps", s.requireAuth(s.handleListApps))
+	mux.HandleFunc("POST /api/apps", s.requireAuth(s.handleCreateApp))
+	mux.HandleFunc("GET /api/apps/{id}", s.requireAuth(s.handleGetApp))
+	mux.HandleFunc("PATCH /api/apps/{id}", s.requireAuth(s.handleUpdateApp))
+	mux.HandleFunc("DELETE /api/apps/{id}", s.requireAuth(s.handleDeleteApp))
+	mux.HandleFunc("GET /api/apps/{id}/events", s.requireAuth(s.handleAppEvents))
+	mux.HandleFunc("POST /api/apps/{id}/ports", s.requireAuth(s.handleAppAllocatePort))
+	mux.HandleFunc("DELETE /api/apps/{id}/ports/{proto}/{port}", s.requireAuth(s.handleAppReleasePort))
+	mux.HandleFunc("POST /api/apps/{id}/rotate-secret", s.requireAuth(s.handleRotateSecret))
+	mux.HandleFunc("POST /api/apps/{id}/disconnect", s.requireAuth(s.handleDisconnectApp))
 
-	mux.HandleFunc("GET /", func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]any{
-			"service":  "tunnel-gate",
-			"version":  version,
-			"connect":  "/connect",
-			"docs":     "/llms.txt",
-			"openapi":  "/openapi.json",
-			"health":   "/healthz",
-			"me":       "/api/me",
-			"info":     "/api/info",
-			"sessions": "/api/sessions",
-			"audit":    "/api/audit",
-			"api":      "/api/apps",
-		})
-	})
+	mux.Handle("/", s.spaHandler())
 	return mux
 }
 
@@ -682,14 +717,9 @@ func (s *Server) serveUDPListener(as *activeSession, port int, pc net.PacketConn
 }
 
 func (s *Server) requireAdmin(next http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		tok := bearerToken(r)
-		if tok == "" || !secureEq(tok, s.adminToken) {
-			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
-			return
-		}
+	return s.requireAdminCaller(func(w http.ResponseWriter, r *http.Request, _ caller) {
 		next(w, r)
-	}
+	})
 }
 
 func (s *Server) handleTLSAsk(w http.ResponseWriter, r *http.Request) {
@@ -768,20 +798,23 @@ func (s *Server) appViewLocked(a App) appView {
 	return appView{App: a, Online: online}
 }
 
-func (s *Server) handleListApps(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) handleListApps(w http.ResponseWriter, _ *http.Request, c caller) {
 	s.mu.RLock()
 	out := make([]appView, 0, len(s.apps))
 	for _, a := range s.apps {
+		if !c.canAccessApp(a) {
+			continue
+		}
 		out = append(out, s.appViewLocked(a))
 	}
 	s.mu.RUnlock()
 	writeJSON(w, 200, map[string]any{"apps": out})
 }
 
-func (s *Server) handleGetApp(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleGetApp(w http.ResponseWriter, r *http.Request, c caller) {
 	s.mu.RLock()
 	a, ok := s.apps[r.PathValue("id")]
-	if !ok {
+	if !ok || !c.canAccessApp(a) {
 		s.mu.RUnlock()
 		writeJSON(w, 404, map[string]any{"error": "app not found"})
 		return
@@ -791,10 +824,14 @@ func (s *Server) handleGetApp(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"app": v})
 }
 
-func (s *Server) handleCreateApp(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleCreateApp(w http.ResponseWriter, r *http.Request, c caller) {
 	var in appInput
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&in); err != nil {
 		writeJSON(w, 400, map[string]any{"error": err.Error()})
+		return
+	}
+	if !c.IsAdmin && (len(in.TCPPorts) > 0 || len(in.UDPPorts) > 0) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "explicit ports are admin-only; use allocateTcp/allocateUdp for auto-assigned ports"})
 		return
 	}
 	name, err := sanitizeAppName(in.Name)
@@ -837,6 +874,25 @@ func (s *Server) handleCreateApp(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.mu.Lock()
+	if !c.IsAdmin && c.User != nil {
+		uApps, uPorts, uCust := s.countUserResourcesLocked(c.User.ID, "")
+		if uApps+1 > c.User.MaxApps {
+			s.mu.Unlock()
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": fmt.Sprintf("tunnel quota reached (%d/%d apps)", uApps, c.User.MaxApps)})
+			return
+		}
+		if uPorts+in.AllocateTCP+in.AllocateUDP > c.User.MaxPorts {
+			s.mu.Unlock()
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": fmt.Sprintf("port quota reached (%d/%d ports)", uPorts, c.User.MaxPorts)})
+			return
+		}
+		newCust := s.countCustomDomains(name, domains)
+		if uCust+newCust > c.User.MaxCustomDomains {
+			s.mu.Unlock()
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": fmt.Sprintf("custom domain quota reached (%d/%d)", uCust, c.User.MaxCustomDomains)})
+			return
+		}
+	}
 	for _, existing := range s.apps {
 		if strings.EqualFold(existing.Name, name) {
 			s.mu.Unlock()
@@ -876,22 +932,36 @@ func (s *Server) handleCreateApp(w http.ResponseWriter, r *http.Request) {
 	if in.MaxSelfPorts != nil && *in.MaxSelfPorts > 0 {
 		maxSelf = *in.MaxSelfPorts
 	}
+	ownerID := ""
+	if c.User != nil {
+		ownerID = c.User.ID
+	}
+	allowSelfDomains := in.AllowSelfDomains != nil && *in.AllowSelfDomains
+	allowSelfPorts := in.AllowSelfPorts != nil && *in.AllowSelfPorts
+	allowSpecificPorts := c.IsAdmin && in.AllowSpecificPorts != nil && *in.AllowSpecificPorts
+	if !c.IsAdmin && c.User != nil {
+		allowSelfDomains = true
+		allowSelfPorts = true
+		allowSpecificPorts = false
+		maxSelf = c.User.MaxPorts
+	}
 	app := App{
 		ID:                 id,
+		OwnerUserID:        ownerID,
 		Name:               name,
 		SecretHash:         hashSecret(secret),
 		Domains:            domains,
 		TCPPorts:           tcpPorts,
 		UDPPorts:           udpPorts,
-		AllowSelfDomains:   in.AllowSelfDomains != nil && *in.AllowSelfDomains,
-		AllowSelfPorts:     in.AllowSelfPorts != nil && *in.AllowSelfPorts,
-		AllowSpecificPorts: in.AllowSpecificPorts != nil && *in.AllowSpecificPorts,
+		AllowSelfDomains:   allowSelfDomains,
+		AllowSelfPorts:     allowSelfPorts,
+		AllowSpecificPorts: allowSpecificPorts,
 		MaxSelfPorts:       maxSelf,
 		CreatedAt:          ts,
 		UpdatedAt:          ts,
 	}
 	s.apps[app.ID] = app
-	err = s.saveLocked()
+	err = s.saveAppLocked(app)
 	v := s.appViewLocked(app)
 	s.mu.Unlock()
 	if err != nil {
@@ -901,13 +971,13 @@ func (s *Server) handleCreateApp(w http.ResponseWriter, r *http.Request) {
 	warnings := s.firewallWarnings(app.TCPPorts, app.UDPPorts)
 	s.audit.record(AuditEvent{
 		Action:  "app.create",
-		Actor:   "admin",
+		Actor:   c.Actor,
 		AppID:   app.ID,
 		AppName: app.Name,
 		Remote:  clientIP(r),
 		Detail:  fmt.Sprintf("domains=%v tcp=%v udp=%v", app.Domains, formatPortRanges(app.TCPPorts), formatPortRanges(app.UDPPorts)),
 	})
-	s.log.Info("app registered", "id", app.ID, "name", app.Name, "domains", app.Domains)
+	s.log.Info("app registered", "id", app.ID, "name", app.Name, "domains", app.Domains, "actor", c.Actor)
 	resp := map[string]any{
 		"app":          v,
 		"secret":       secret,
@@ -919,16 +989,20 @@ func (s *Server) handleCreateApp(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, resp)
 }
 
-func (s *Server) handleUpdateApp(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleUpdateApp(w http.ResponseWriter, r *http.Request, c caller) {
 	id := r.PathValue("id")
 	var in appInput
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&in); err != nil {
 		writeJSON(w, 400, map[string]any{"error": err.Error()})
 		return
 	}
+	if !c.IsAdmin && (in.TCPPorts != nil || in.UDPPorts != nil || in.Disabled != nil || in.AllowSelfDomains != nil || in.AllowSelfPorts != nil || in.AllowSpecificPorts != nil || in.MaxSelfPorts != nil) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "only admins can modify explicit ports, disabled state, or capability flags"})
+		return
+	}
 	s.mu.Lock()
 	app, ok := s.apps[id]
-	if !ok {
+	if !ok || !c.canAccessApp(app) {
 		s.mu.Unlock()
 		writeJSON(w, 404, map[string]any{"error": "app not found"})
 		return
@@ -955,6 +1029,14 @@ func (s *Server) handleUpdateApp(w http.ResponseWriter, r *http.Request) {
 			s.mu.Unlock()
 			writeJSON(w, 400, map[string]any{"error": err.Error()})
 			return
+		}
+		if !c.IsAdmin && c.User != nil {
+			_, _, otherCust := s.countUserResourcesLocked(c.User.ID, app.ID)
+			if otherCust+s.countCustomDomains(app.Name, domains) > c.User.MaxCustomDomains {
+				s.mu.Unlock()
+				writeJSON(w, http.StatusForbidden, map[string]any{"error": fmt.Sprintf("custom domain quota reached (max %d)", c.User.MaxCustomDomains)})
+				return
+			}
 		}
 		app.Domains = domains
 	}
@@ -1004,7 +1086,7 @@ func (s *Server) handleUpdateApp(w http.ResponseWriter, r *http.Request) {
 	}
 	app.UpdatedAt = time.Now().Unix()
 	s.apps[id] = app
-	err := s.saveLocked()
+	err := s.saveAppLocked(app)
 	var drop *activeSession
 	if app.Disabled {
 		drop = s.sessions[id]
@@ -1026,7 +1108,7 @@ func (s *Server) handleUpdateApp(w http.ResponseWriter, r *http.Request) {
 	}
 	s.audit.record(AuditEvent{
 		Action:  action,
-		Actor:   "admin",
+		Actor:   c.Actor,
 		AppID:   app.ID,
 		AppName: app.Name,
 		Remote:  clientIP(r),
@@ -1039,18 +1121,18 @@ func (s *Server) handleUpdateApp(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, resp)
 }
 
-func (s *Server) handleDeleteApp(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleDeleteApp(w http.ResponseWriter, r *http.Request, c caller) {
 	id := r.PathValue("id")
 	s.mu.Lock()
 	app, ok := s.apps[id]
-	if !ok {
+	if !ok || !c.canAccessApp(app) {
 		s.mu.Unlock()
 		writeJSON(w, 404, map[string]any{"error": "app not found"})
 		return
 	}
 	delete(s.apps, id)
 	drop := s.sessions[id]
-	err := s.saveLocked()
+	err := s.removeAppLocked(id)
 	s.mu.Unlock()
 	if drop != nil {
 		s.dropSession(drop)
@@ -1061,12 +1143,12 @@ func (s *Server) handleDeleteApp(w http.ResponseWriter, r *http.Request) {
 	}
 	s.audit.record(AuditEvent{
 		Action:  "app.delete",
-		Actor:   "admin",
+		Actor:   c.Actor,
 		AppID:   app.ID,
 		AppName: app.Name,
 		Remote:  clientIP(r),
 	})
-	s.log.Info("app removed", "id", id)
+	s.log.Info("app removed", "id", id, "actor", c.Actor)
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 

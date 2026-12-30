@@ -84,13 +84,16 @@ For every incoming HTTP request, TCP connection, or UDP peer session, `tunnel-ga
 - **HTTP/HTTPS/WebSockets** carry the hostname on the wire (`Host` header / TLS SNI), so unlimited domains share port `443`.
 - **Plain TCP (PostgreSQL, Redis, MySQL, SSH) and UDP** do **not** carry a hostname on the wire. DNS resolves the friendly hostname to `<VPS_IP>`, and the server only sees `<VPS_IP>:<port>`. Each exposed TCP/UDP service must therefore use a unique public port allocated to its app.
 
-## 6. Security Model
+## 6. Security Model & Multi-User Controls
 
 | Boundary | Control |
 |---|---|
-| Admin API (`/api/apps`) | Constant-time Bearer token check against `/etc/tunnel-gate/admin_token` (`0640`). |
-| Client auth (`/connect`) | Per-app random secret stored only as a SHA-256 hash in `apps.json` (`0600`). Revoking/disabling an app immediately drops its live session and stops TLS renewals. |
-| Tenant isolation | `validateHello` rejects any domain or port range not explicitly assigned to that app; `checkConflictsLocked` prevents two apps from registering overlapping domains or ports. |
+| Domain separation | `-panel-host` (gateway UI/API/WSS) and its subdomains are blocked from app registrations; auto-assigned apps use `<unique-name>.<default-domain>` (wildcard DNS-01 cert). |
+| User auth & sessions | Pure-Go SQLite (`modernc.org/sqlite`, `MaxOpenConns(1)` for minimal RAM), `bcrypt` cost 10, invite-only signup by default (`-allow-signup=false`), `HttpOnly`/`Secure`/`SameSite=Lax` session cookies with CSRF header verification (`X-Requested-With: tunnel-gate`), per-IP login rate limiting. |
+| Personal & admin tokens | Scoped `tg_pat_...` personal API tokens (stored SHA-256-hashed) enforce user ownership and quotas (`maxApps: 3`, `maxPorts: 3`, `maxCustomDomains: 2` default). Break-glass `/etc/tunnel-gate/admin_token` remains active for automation. |
+| Port pool & standardized ports | Shared pool defaults to `10000-32767` (below Linux's `32768-60999` ephemeral range). Non-admin allocations pick a cryptographically random free port and skip privileged/standardized ports (`<1024`, DBs, SSH, DNS, `3000`, `8080`, etc.). Only admins / `allowSpecificPorts` apps may request pinned ports. |
+| Client auth (`/connect`) | Per-app random secret stored only as a SHA-256 hash. Revoking/disabling an app immediately drops its live session and stops TLS renewals. |
+| Tenant isolation | `validateHello` rejects any domain or port range not explicitly assigned to that app; `checkConflictsLocked` prevents two apps from registering overlapping domains or ports; users receive `404` on other users' apps. |
 | On-Demand TLS gate | `/tls-ask` rejects non-loopback `RemoteAddr` and any request carrying `X-Forwarded-For` or `CF-Connecting-IP`. |
 | Header spoofing | Caddy strips `CF-Connecting-IP` on every site block before proxying upstream. |
 | Loopback control ports | `:7501` and `:18080` bind `127.0.0.1` only; only Caddy reaches them. |

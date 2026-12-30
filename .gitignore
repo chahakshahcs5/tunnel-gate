@@ -1,6 +1,10 @@
-dist/
+/dist/
+web/node_modules/
 *.exe
 apps.json
+*.db
+*.db-wal
+*.db-shm
 tunnel-client.json
 *.key
 *.pem

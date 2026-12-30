@@ -67,9 +67,11 @@ Expose local HTTP/HTTPS/WebSocket apps, raw TCP services, and UDP ports without 
    - Ports outside the gateway's firewall pool trigger a warning on POST/PATCH /api/apps (and are rejected with 400 on PATCH /api/me) until opened in the OS firewall and cloud security group.
 
 3. **Authentication:**
-   - **Admin endpoints:** Authorization: Bearer <admin-token>
+   - **Web UI / Session cookie:** HttpOnly SameSite=Lax cookie (requires X-Requested-With: tunnel-gate on mutations).
+   - **Personal API token (user or admin scoped):** Authorization: Bearer tg_pat_... (created in Web UI -> API & Docs).
+   - **Break-glass Admin token:** Authorization: Bearer <admin-token>
    - **Client self-service endpoints:** X-Tunnel-App: <app-id> AND Authorization: Bearer <app-secret>
-   - Keep the admin token out of client apps. Clients should use /api/me, /api/me/config, and /api/me/events.
+   - Keep the admin token out of client apps. Clients should use /api/me, /api/me/config, /api/me/events, and /api/me/ports.
 
 ## Client Setup (3 Steps)
 
@@ -107,18 +109,30 @@ Expose local HTTP/HTTPS/WebSocket apps, raw TCP services, and UDP ports without 
 - DELETE /api/me/ports/{proto}/{port} -> release an assigned port back to the shared pool
 - DELETE /api/me                      -> unregister yourself (deletes app, drops session, frees domains/ports)
 
-### Admin (Bearer <admin-token>)
+### Authenticated Web UI / Personal Token (cookie or Bearer tg_pat_...)
+- GET /api/auth/me                          -> auth state, setupRequired, allowSignup, defaultDomain
+- POST /api/auth/setup                      -> create first admin account (adopts migrated apps; disabled once any user exists)
+- POST /api/auth/login                      -> sign in with username/email + password (sets HttpOnly cookie)
+- POST /api/auth/logout                     -> revoke session cookie
+- POST /api/auth/signup                     -> register user (requires inviteCode unless allowSignup=true)
+- GET /api/overview                         -> scoped summary stats, quotas, and live sessions
+- GET/POST/DELETE /api/tokens[/{id}]        -> manage personal tg_pat_... tokens
+- GET/POST /api/apps                        -> list or create tunnels (users get auto-assigned domains/ports within quotas)
+- GET/PATCH/DELETE /api/apps/{id}           -> view, edit, or delete tunnel
+- GET /api/apps/{id}/events                 -> recent audit/error events for a tunnel
+- POST /api/apps/{id}/ports                 -> auto-assign 1 random non-standardized port (explicit port admin-only)
+- DELETE /api/apps/{id}/ports/{proto}/{port} -> release port back to shared pool
+- POST /api/apps/{id}/rotate-secret         -> rotate secret, drop old session, return new secret once
+- POST /api/apps/{id}/disconnect            -> drop live session without deleting/disabling
+
+### Admin (role=admin or Bearer <admin-token>)
 - GET /api/info                     -> gateway info, firewall pool, used/free/suggested ports, warnings
 - GET /api/sessions                 -> live tunnels with byte/request/error counters
 - GET /api/audit                    -> audit log (?app=<id>&action=<name>&limit=100)
-- GET /api/apps                     -> list registered apps
-- POST /api/apps                    -> create app (returns secret once + clientConfig + warnings)
-- GET /api/apps/{id}                -> get app details
-- PATCH /api/apps/{id}              -> update name, domains, tcpPorts, udpPorts, disabled, allowSelfDomains, allowSelfPorts, maxSelfPorts
-- DELETE /api/apps/{id}             -> delete app and drop live session
-- POST /api/apps/{id}/rotate-secret -> rotate secret, drop old session, return new secret once
-- POST /api/apps/{id}/disconnect    -> drop live session without deleting/disabling
-- GET /metrics                      -> Prometheus text metrics
+- GET/POST/PATCH/DELETE /api/admin/users[/{id}]   -> manage users, roles, quotas, suspend/ban
+- GET/POST/DELETE /api/admin/invites[/{id}]       -> manage invite codes
+- GET/PATCH /api/admin/settings                   -> toggle open signup and default quotas
+- GET /metrics                                    -> Prometheus text metrics
 
 ## Common Errors
 

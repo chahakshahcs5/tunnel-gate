@@ -228,7 +228,7 @@ func (s *Server) handleMeAllocatePort(w http.ResponseWriter, r *http.Request, ap
 	}
 	cur.UpdatedAt = time.Now().Unix()
 	s.apps[cur.ID] = cur
-	saveErr := s.saveLocked()
+	saveErr := s.saveAppLocked(cur)
 	v := s.appViewLocked(cur)
 	s.mu.Unlock()
 	if saveErr != nil {
@@ -281,7 +281,7 @@ func (s *Server) handleMeReleasePort(w http.ResponseWriter, r *http.Request, app
 	}
 	cur.UpdatedAt = time.Now().Unix()
 	s.apps[cur.ID] = cur
-	saveErr := s.saveLocked()
+	saveErr := s.saveAppLocked(cur)
 	v := s.appViewLocked(cur)
 	s.mu.Unlock()
 	if saveErr != nil {

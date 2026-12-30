@@ -2,7 +2,9 @@
 
 Standalone, pure-Go multi-domain reverse tunnel gateway (HTTP, HTTPS, WebSockets, raw TCP, and UDP) built on `WebSocket + yamux` and paired with Caddy for automatic wildcard and on-demand Let's Encrypt TLS.
 
-Register any app once, get an isolated `appId` + `secret`, and expose its domains and ports outbound via `tunnel-client` — no inbound home ports, no third-party tunnel SaaS, and zero manual Caddy edits when adding new domains.
+Includes a lightweight **embedded Web UI** (React + Tailwind compiled into the Go binary), **SQLite** state storage with automatic `apps.json` migration, **bcrypt** user accounts with invite-only signup, **personal API tokens** (`tg_pat_...`), per-user quotas, separate gateway vs. default app domains (`-default-domain`), and **dynamic random non-standardized port leasing** (`10000-32767`).
+
+Register any app from the Web UI or API, get an isolated `appId` + `secret`, and expose its domains and ports outbound via `tunnel-client` — no inbound home ports, no third-party tunnel SaaS, and zero manual Caddy edits when adding new domains.
 
 ## Architecture
 
@@ -35,24 +37,38 @@ Internet
 
 ### Client self-service (`X-Tunnel-App` + `Authorization: Bearer <app-secret>`)
 - `GET /api/me` — own app config, live session stats, gateway firewall pool, warnings (plus free/suggested ports when `allowSelfPorts: true`)
-- `PATCH /api/me` — self-update `name`, `domains` (requires `allowSelfDomains: true`), and in-pool `tcpPorts`/`udpPorts` (requires `allowSelfPorts: true`, capped by `maxSelfPorts`, default `16`)
+- `PATCH /api/me` — self-update `name`, `domains` (requires `allowSelfDomains: true`), and in-pool non-standardized `tcpPorts`/`udpPorts` (requires `allowSelfPorts: true`, capped by `maxSelfPorts`, default `3`)
+- `POST /api/me/ports` — auto-assign 1 random non-standardized TCP/UDP port from the shared firewall pool (explicit `port` is `403` unless `allowSpecificPorts: true`)
+- `DELETE /api/me/ports/{proto}/{port}` — release an assigned port back to the shared pool
 - `GET /api/me/config` — ready-to-save `tunnel-client.json` template (secret redacted)
 - `GET /api/me/events?limit=50` — caller's own recent audit/error events
 - `PATCH /api/me/domains` — update own domains (only if admin enabled `allowSelfDomains: true`)
 - `DELETE /api/me` — unregister self (deletes app, drops live session, frees domains/ports)
 
-### Admin (`Authorization: Bearer <admin_token>`)
+### Web UI, Auth & Personal Tokens (`tg_session` cookie or `Bearer tg_pat_...`)
+- `GET /` — embedded React SPA (returns JSON discovery when `Accept: application/json`)
+- `GET /api/auth/me`, `POST /api/auth/setup`, `POST /api/auth/login`, `POST /api/auth/logout`, `POST /api/auth/signup`
+- `GET /api/overview` — scoped summary counters, quotas, and active sessions
+- `GET/POST/DELETE /api/tokens[/{id}]` — create/list/revoke personal `tg_pat_...` API tokens
+- `GET/POST/PATCH/DELETE /api/apps[/{id}]` — user-scoped tunnel management (auto-assigned `<name>.<defaultDomain>` when `domains` is omitted; normal users use `allocateTcp`/`allocateUdp` within quotas)
+- `POST /api/apps/{id}/ports`, `DELETE /api/apps/{id}/ports/{proto}/{port}`, `GET /api/apps/{id}/events`
+- `POST /api/apps/{id}/rotate-secret`, `POST /api/apps/{id}/disconnect`
+
+### Admin (`role: admin` or break-glass `Authorization: Bearer <admin_token>`)
 - `GET /api/info` — gateway metadata, firewall pool, used/free/suggested ports, warnings
 - `GET /api/sessions` — live tunnels with request/connection/packet/byte/error counters
-- `GET /api/audit?app=<id>&action=<name>&limit=100` — filtered audit log (ring buffer + rotating `audit.jsonl`)
+- `GET /api/audit?app=<id>&action=<name>&limit=100` — filtered audit log (SQLite-backed when `-db` is enabled, rotating `audit.jsonl` otherwise)
 - `GET /metrics` — Prometheus text metrics
-- `GET/POST/PATCH/DELETE /api/apps[/{id}]` — registration API (`POST`/`PATCH` include `warnings` for ports outside `-firewall-*-ports`)
-- `POST /api/apps/{id}/rotate-secret` — rotate secret, drop old session, return new secret once
-- `POST /api/apps/{id}/disconnect` — drop live session without deleting/disabling
+- `GET/POST/PATCH/DELETE /api/admin/users[/{id}]` — user accounts, roles, quotas, disable/enable
+- `GET/POST/DELETE /api/admin/invites[/{id}]` — single- or multi-use invite codes
+- `GET/PATCH /api/admin/settings` — toggle open signup and default quotas
 
 ### Key server flags
-- `-firewall-tcp-ports` / `-firewall-udp-ports` — comma-separated pre-opened firewall port ranges (e.g. `15400-16499,20000-20499`) used by `/api/info` free-port math and `POST`/`PATCH` warnings
-- `-audit-log` — JSONL audit log path (defaults to `audit.jsonl` beside `-data`; rotates at 5 MiB)
+- `-db` — SQLite database path (default `/var/lib/tunnel-gate/tunnel-gate.db`; auto-imports `-data` `apps.json` on first boot; pass empty string for JSON-only mode)
+- `-default-domain` — default wildcard domain for auto-assigned app subdomains (separate from `-panel-host`, e.g. `trytunnelgate.example.com`)
+- `-allow-signup` — initial default for open signup without invite codes (`false` by default; toggleable in Admin UI)
+- `-firewall-tcp-ports` / `-firewall-udp-ports` — comma-separated pre-opened firewall port ranges (recommended: `10000-32767`, safely below Linux's `32768-60999` ephemeral range)
+- `-audit-log` — fallback JSONL audit log path when `-db` is empty (rotates at 5 MiB)
 
 ## Client CLI flags
 - `-config <path>` — path to `tunnel-client.json`
@@ -81,9 +97,10 @@ Point a DNS-only (unproxied) `A` record for `hello.com` (and `www.hello.com`) to
 ## Build & test
 
 ```bash
+cd web && npm install && npm run typecheck && npm run build && cd ..
 go test ./...
-GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o dist/tunnel-gate-linux-amd64 ./cmd/tunnel-gate
-GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o dist/tunnel-client-linux-amd64 ./cmd/tunnel-client
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o dist/tunnel-gate-linux-amd64 ./cmd/tunnel-gate
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o dist/tunnel-client-linux-amd64 ./cmd/tunnel-client
 go build -trimpath -o dist/tunnel-client.exe ./cmd/tunnel-client
 ```
 

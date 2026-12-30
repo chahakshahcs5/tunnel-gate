@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"database/sql"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -33,6 +34,8 @@ type auditLog struct {
 	maxBytes int64
 
 	mu       sync.Mutex
+	db       *sql.DB
+	inserts  int
 	events   []AuditEvent
 	lastSpam map[string]time.Time
 }
@@ -46,6 +49,12 @@ func newAuditLog(path string) *auditLog {
 	}
 	al.loadTail()
 	return al
+}
+
+func (al *auditLog) attachDB(db *sql.DB) {
+	al.mu.Lock()
+	al.db = db
+	al.mu.Unlock()
 }
 
 func (al *auditLog) loadTail() {
@@ -89,6 +98,17 @@ func (al *auditLog) record(ev AuditEvent) {
 	if len(al.events) > al.maxRing {
 		copy(al.events, al.events[len(al.events)-al.maxRing:])
 		al.events = al.events[:al.maxRing]
+	}
+	if al.db != nil {
+		_, _ = al.db.Exec(
+			`INSERT INTO audit_events(ts, action, actor, app_id, app_name, remote, detail) VALUES(?, ?, ?, ?, ?, ?, ?)`,
+			ev.TS, ev.Action, ev.Actor, ev.AppID, ev.AppName, ev.Remote, ev.Detail,
+		)
+		al.inserts++
+		if al.inserts%100 == 0 {
+			_, _ = al.db.Exec(`DELETE FROM audit_events WHERE id NOT IN (SELECT id FROM audit_events ORDER BY id DESC LIMIT ?)`, maxSQLiteAuditRows)
+		}
+		return
 	}
 	al.appendFileLocked(ev)
 }
@@ -152,6 +172,35 @@ func (al *auditLog) query(appID, action string, limit int) []AuditEvent {
 		limit = 500
 	}
 	action = strings.TrimSpace(action)
+	al.mu.Lock()
+	db := al.db
+	al.mu.Unlock()
+	if db != nil {
+		q := `SELECT ts, action, actor, app_id, app_name, remote, detail FROM audit_events WHERE 1=1`
+		var args []any
+		if appID != "" {
+			q += ` AND app_id = ?`
+			args = append(args, appID)
+		}
+		if action != "" {
+			q += ` AND (action = ? OR action LIKE ?)`
+			args = append(args, action, action+".%")
+		}
+		q += ` ORDER BY id DESC LIMIT ?`
+		args = append(args, limit)
+		rows, err := db.Query(q, args...)
+		if err == nil {
+			defer rows.Close()
+			out := make([]AuditEvent, 0)
+			for rows.Next() {
+				var ev AuditEvent
+				if serr := rows.Scan(&ev.TS, &ev.Action, &ev.Actor, &ev.AppID, &ev.AppName, &ev.Remote, &ev.Detail); serr == nil {
+					out = append(out, ev)
+				}
+			}
+			return out
+		}
+	}
 	al.mu.Lock()
 	defer al.mu.Unlock()
 	out := make([]AuditEvent, 0, min(limit, len(al.events)))

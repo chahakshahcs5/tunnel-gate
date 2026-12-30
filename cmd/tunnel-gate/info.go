@@ -362,7 +362,7 @@ func (s *Server) handleMePatch(w http.ResponseWriter, r *http.Request, app App) 
 	}
 	cur.UpdatedAt = time.Now().Unix()
 	s.apps[app.ID] = cur
-	saveErr := s.saveLocked()
+	saveErr := s.saveAppLocked(cur)
 	v := s.appViewLocked(cur)
 	s.mu.Unlock()
 	if saveErr != nil {
@@ -429,7 +429,7 @@ func (s *Server) handleMeDomains(w http.ResponseWriter, r *http.Request, app App
 	cur.Domains = domains
 	cur.UpdatedAt = time.Now().Unix()
 	s.apps[app.ID] = cur
-	saveErr := s.saveLocked()
+	saveErr := s.saveAppLocked(cur)
 	v := s.appViewLocked(cur)
 	s.mu.Unlock()
 	if saveErr != nil {
@@ -457,7 +457,7 @@ func (s *Server) handleMeDelete(w http.ResponseWriter, r *http.Request, app App)
 	}
 	delete(s.apps, app.ID)
 	drop := s.sessions[app.ID]
-	saveErr := s.saveLocked()
+	saveErr := s.removeAppLocked(app.ID)
 	s.mu.Unlock()
 	if drop != nil {
 		s.dropSession(drop)
@@ -478,7 +478,7 @@ func (s *Server) handleMeDelete(w http.ResponseWriter, r *http.Request, app App)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "deleted": cur.ID})
 }
 
-func (s *Server) handleRotateSecret(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleRotateSecret(w http.ResponseWriter, r *http.Request, c caller) {
 	id := r.PathValue("id")
 	newSecret, err := randomHex(24)
 	if err != nil {
@@ -487,7 +487,7 @@ func (s *Server) handleRotateSecret(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Lock()
 	app, ok := s.apps[id]
-	if !ok {
+	if !ok || !c.canAccessApp(app) {
 		s.mu.Unlock()
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "app not found"})
 		return
@@ -496,7 +496,7 @@ func (s *Server) handleRotateSecret(w http.ResponseWriter, r *http.Request) {
 	app.UpdatedAt = time.Now().Unix()
 	s.apps[id] = app
 	drop := s.sessions[id]
-	saveErr := s.saveLocked()
+	saveErr := s.saveAppLocked(app)
 	v := s.appViewLocked(app)
 	s.mu.Unlock()
 	if drop != nil {
@@ -508,7 +508,7 @@ func (s *Server) handleRotateSecret(w http.ResponseWriter, r *http.Request) {
 	}
 	s.audit.record(AuditEvent{
 		Action:  "secret.rotate",
-		Actor:   "admin",
+		Actor:   c.Actor,
 		AppID:   app.ID,
 		AppName: app.Name,
 		Remote:  clientIP(r),
@@ -521,13 +521,13 @@ func (s *Server) handleRotateSecret(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) handleDisconnectApp(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleDisconnectApp(w http.ResponseWriter, r *http.Request, c caller) {
 	id := r.PathValue("id")
 	s.mu.RLock()
 	app, ok := s.apps[id]
 	drop := s.sessions[id]
 	s.mu.RUnlock()
-	if !ok {
+	if !ok || !c.canAccessApp(app) {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "app not found"})
 		return
 	}
@@ -536,7 +536,7 @@ func (s *Server) handleDisconnectApp(w http.ResponseWriter, r *http.Request) {
 	}
 	s.audit.record(AuditEvent{
 		Action:  "session.kick",
-		Actor:   "admin",
+		Actor:   c.Actor,
 		AppID:   app.ID,
 		AppName: app.Name,
 		Remote:  clientIP(r),
