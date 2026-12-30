@@ -156,13 +156,26 @@ func (a wsAddr) Network() string { return "ws" }
 func (a wsAddr) String() string  { return string(a) }
 
 func Bridge(a, b io.ReadWriteCloser) {
+	BridgeCount(a, b, nil, nil)
+}
+
+// BridgeCount copies bytes bidirectionally until either side closes, adding
+// transferred byte counts to aToB (read from b, written to a) and bToA (read
+// from a, written to b) when non-nil.
+func BridgeCount(a, b io.ReadWriteCloser, aToB, bToA *atomic.Int64) {
 	done := make(chan struct{}, 2)
 	go func() {
-		_, _ = io.Copy(a, b)
+		n, _ := io.Copy(a, b)
+		if aToB != nil && n > 0 {
+			aToB.Add(n)
+		}
 		done <- struct{}{}
 	}()
 	go func() {
-		_, _ = io.Copy(b, a)
+		n, _ := io.Copy(b, a)
+		if bToA != nil && n > 0 {
+			bToA.Add(n)
+		}
 		done <- struct{}{}
 	}()
 	<-done

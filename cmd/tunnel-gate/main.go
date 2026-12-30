@@ -32,6 +32,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -39,6 +40,8 @@ import (
 
 	"tunnel-gate/internal/transport"
 )
+
+const version = "0.2.0"
 
 type PortRange struct {
 	Start int `json:"start"`
@@ -50,15 +53,16 @@ func (r PortRange) Contains(p int) bool {
 }
 
 type App struct {
-	ID         string      `json:"id"`
-	Name       string      `json:"name"`
-	SecretHash string      `json:"secretHash"`
-	Domains    []string    `json:"domains,omitempty"`
-	TCPPorts   []PortRange `json:"tcpPorts,omitempty"`
-	UDPPorts   []PortRange `json:"udpPorts,omitempty"`
-	Disabled   bool        `json:"disabled,omitempty"`
-	CreatedAt  int64       `json:"createdAt"`
-	UpdatedAt  int64       `json:"updatedAt"`
+	ID               string      `json:"id"`
+	Name             string      `json:"name"`
+	SecretHash       string      `json:"secretHash"`
+	Domains          []string    `json:"domains,omitempty"`
+	TCPPorts         []PortRange `json:"tcpPorts,omitempty"`
+	UDPPorts         []PortRange `json:"udpPorts,omitempty"`
+	Disabled         bool        `json:"disabled,omitempty"`
+	AllowSelfDomains bool        `json:"allowSelfDomains,omitempty"`
+	CreatedAt        int64       `json:"createdAt"`
+	UpdatedAt        int64       `json:"updatedAt"`
 }
 
 type stateFile struct {
@@ -66,14 +70,26 @@ type stateFile struct {
 }
 
 type activeSession struct {
-	appID    string
-	appName  string
-	sess     *yamux.Session
-	domains  []string
-	tcpPorts []int
-	udpPorts []int
-	closers  []io.Closer
-	closed   chan struct{}
+	appID       string
+	appName     string
+	remoteAddr  string
+	connectedAt int64
+	sess        *yamux.Session
+	domains     []string
+	tcpPorts    []int
+	udpPorts    []int
+	closers     []io.Closer
+	closed      chan struct{}
+
+	httpReqs atomic.Int64
+	tcpConns atomic.Int64
+	udpPkts  atomic.Int64
+	bytesIn  atomic.Int64
+	bytesOut atomic.Int64
+
+	errMu       sync.Mutex
+	lastError   string
+	lastErrorAt int64
 }
 
 func (a *activeSession) closeAll() {
@@ -89,7 +105,18 @@ type Server struct {
 	dataPath     string
 	adminToken   string
 	reservedHost string
+	fwTCP        []PortRange
+	fwUDP        []PortRange
+	startedAt    int64
+	audit        *auditLog
 	log          *slog.Logger
+
+	totalHTTPReqs atomic.Int64
+	totalTCPConns atomic.Int64
+	totalUDPPkts  atomic.Int64
+	totalBytesIn  atomic.Int64
+	totalBytesOut atomic.Int64
+	totalErrors   atomic.Int64
 
 	mu       sync.RWMutex
 	apps     map[string]App
@@ -103,6 +130,9 @@ func main() {
 	dataPath := flag.String("data", "/var/lib/tunnel-gate/apps.json", "JSON store path")
 	adminTokenFile := flag.String("admin-token-file", "/etc/tunnel-gate/admin_token", "admin bearer token file")
 	reservedHost := flag.String("panel-host", "tunnel.example.com", "host served directly by tunnel-gate")
+	fwTCPSpec := flag.String("firewall-tcp-ports", "", "comma-separated pre-opened public TCP port ranges (e.g. 15400-16499,20000-20499)")
+	fwUDPSpec := flag.String("firewall-udp-ports", "", "comma-separated pre-opened public UDP port ranges (e.g. 20500-20999)")
+	auditPath := flag.String("audit-log", "", "JSONL audit log path (defaults to audit.jsonl beside -data)")
 	flag.Parse()
 
 	log := slog.New(slog.NewTextHandler(os.Stdout, nil))
@@ -111,7 +141,24 @@ func main() {
 		log.Error("admin token", "err", err)
 		os.Exit(1)
 	}
+	fwTCP, err := parseRangeListFlag(*fwTCPSpec)
+	if err != nil {
+		log.Error("firewall-tcp-ports", "err", err)
+		os.Exit(1)
+	}
+	fwUDP, err := parseRangeListFlag(*fwUDPSpec)
+	if err != nil {
+		log.Error("firewall-udp-ports", "err", err)
+		os.Exit(1)
+	}
+	resolvedAudit := strings.TrimSpace(*auditPath)
+	if resolvedAudit == "" {
+		resolvedAudit = filepath.Join(filepath.Dir(*dataPath), "audit.jsonl")
+	}
 	s := newServer(*addr, *httpAddr, *dataPath, adminTok, *reservedHost, log)
+	s.fwTCP = mergeRanges(fwTCP)
+	s.fwUDP = mergeRanges(fwUDP)
+	s.audit = newAuditLog(resolvedAudit)
 	if err := s.load(); err != nil && !errors.Is(err, os.ErrNotExist) {
 		log.Error("load state", "err", err)
 		os.Exit(1)
@@ -152,6 +199,8 @@ func newServer(addr, httpAddr, dataPath, adminToken, reservedHost string, log *s
 		dataPath:     dataPath,
 		adminToken:   adminToken,
 		reservedHost: normalizeHost(reservedHost),
+		startedAt:    time.Now().Unix(),
+		audit:        newAuditLog(""),
 		log:          log,
 		apps:         map[string]App{},
 		sessions:     map[string]*activeSession{},
@@ -181,9 +230,28 @@ func newServer(addr, httpAddr, dataPath, adminToken, reservedHost string, log *s
 			}
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			s.totalErrors.Add(1)
+			host := normalizeHost(r.Host)
 			if errors.Is(err, errNoRoute) {
-				http.Error(w, "no tunnel connected for "+normalizeHost(r.Host)+"\n", http.StatusBadGateway)
+				s.audit.recordThrottled("http-noroute:"+host, 30*time.Second, AuditEvent{
+					Action: "http.error",
+					Actor:  "proxy",
+					Remote: clientIP(r),
+					Detail: fmt.Sprintf("host=%s err=no live tunnel", host),
+				})
+				http.Error(w, "no tunnel connected for "+host+"\n", http.StatusBadGateway)
 				return
+			}
+			if as := s.findSessionForHost(host); as != nil {
+				as.recordError(err.Error())
+				s.audit.recordThrottled("http-err:"+as.appID+":"+err.Error(), 15*time.Second, AuditEvent{
+					Action:  "http.error",
+					Actor:   "proxy",
+					AppID:   as.appID,
+					AppName: as.appName,
+					Remote:  clientIP(r),
+					Detail:  fmt.Sprintf("host=%s err=%s", host, err.Error()),
+				})
 			}
 			s.log.Warn("http proxy error", "host", r.Host, "err", err)
 			http.Error(w, "tunnel upstream error\n", http.StatusBadGateway)
@@ -208,6 +276,8 @@ func (s *Server) dialHTTPBackend(_ context.Context, _, addr string) (net.Conn, e
 		_ = stream.Close()
 		return nil, err
 	}
+	sess.httpReqs.Add(1)
+	s.totalHTTPReqs.Add(1)
 	_ = stream.SetDeadline(time.Time{})
 	return stream, nil
 }
@@ -242,16 +312,43 @@ func (s *Server) controlRoutes() http.Handler {
 	})
 	mux.HandleFunc("GET /connect", s.handleConnect)
 	mux.HandleFunc("GET /tls-ask", s.handleTLSAsk)
+	mux.HandleFunc("GET /llms.txt", s.handleLLMsTxt)
+	mux.HandleFunc("GET /docs", s.handleLLMsTxt)
+	mux.HandleFunc("GET /openapi.json", s.handleOpenAPI)
+
+	mux.HandleFunc("GET /api/me", s.requireApp(s.handleMe))
+	mux.HandleFunc("GET /api/me/config", s.requireApp(s.handleMeConfig))
+	mux.HandleFunc("GET /api/me/events", s.requireApp(s.handleMeEvents))
+	mux.HandleFunc("PATCH /api/me/domains", s.requireApp(s.handleMeDomains))
+	mux.HandleFunc("DELETE /api/me", s.requireApp(s.handleMeDelete))
+
+	mux.HandleFunc("GET /api/info", s.requireAdmin(s.handleInfo))
+	mux.HandleFunc("GET /api/sessions", s.requireAdmin(s.handleListSessions))
+	mux.HandleFunc("GET /api/audit", s.requireAdmin(s.handleAudit))
+	mux.HandleFunc("GET /metrics", s.requireAdmin(s.handleMetrics))
 
 	mux.HandleFunc("GET /api/apps", s.requireAdmin(s.handleListApps))
 	mux.HandleFunc("POST /api/apps", s.requireAdmin(s.handleCreateApp))
 	mux.HandleFunc("GET /api/apps/{id}", s.requireAdmin(s.handleGetApp))
 	mux.HandleFunc("PATCH /api/apps/{id}", s.requireAdmin(s.handleUpdateApp))
 	mux.HandleFunc("DELETE /api/apps/{id}", s.requireAdmin(s.handleDeleteApp))
+	mux.HandleFunc("POST /api/apps/{id}/rotate-secret", s.requireAdmin(s.handleRotateSecret))
+	mux.HandleFunc("POST /api/apps/{id}/disconnect", s.requireAdmin(s.handleDisconnectApp))
 
 	mux.HandleFunc("GET /", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"service":"tunnel-gate","connect":"/connect","api":"/api/apps","health":"/healthz"}` + "\n"))
+		writeJSON(w, http.StatusOK, map[string]any{
+			"service":  "tunnel-gate",
+			"version":  version,
+			"connect":  "/connect",
+			"docs":     "/llms.txt",
+			"openapi":  "/openapi.json",
+			"health":   "/healthz",
+			"me":       "/api/me",
+			"info":     "/api/info",
+			"sessions": "/api/sessions",
+			"audit":    "/api/audit",
+			"api":      "/api/apps",
+		})
 	})
 	return mux
 }
@@ -259,8 +356,16 @@ func (s *Server) controlRoutes() http.Handler {
 func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 	appID := strings.TrimSpace(r.Header.Get("X-Tunnel-App"))
 	secret := bearerToken(r)
+	remote := clientIP(r)
 	app, err := s.authApp(appID, secret)
 	if err != nil {
+		s.audit.recordThrottled("connect-auth:"+remote+":"+appID, 15*time.Second, AuditEvent{
+			Action: "auth.fail",
+			Actor:  "client",
+			AppID:  appID,
+			Remote: remote,
+			Detail: "connect: " + err.Error(),
+		})
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
@@ -292,6 +397,14 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 		_ = transport.WriteFrame(regStream, transport.ServerAck{OK: false, Error: err.Error()})
 		_ = regStream.Close()
 		_ = sess.Close()
+		s.audit.record(AuditEvent{
+			Action:  "tunnel.reject",
+			Actor:   "app:" + app.ID,
+			AppID:   app.ID,
+			AppName: app.Name,
+			Remote:  remote,
+			Detail:  err.Error(),
+		})
 		s.log.Warn("tunnel registration rejected", "app", app.Name, "err", err)
 		return
 	}
@@ -309,13 +422,15 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 	}
 
 	as := &activeSession{
-		appID:    app.ID,
-		appName:  app.Name,
-		sess:     sess,
-		domains:  domains,
-		tcpPorts: tcpPorts,
-		udpPorts: udpPorts,
-		closed:   make(chan struct{}),
+		appID:       app.ID,
+		appName:     app.Name,
+		remoteAddr:  remote,
+		connectedAt: time.Now().Unix(),
+		sess:        sess,
+		domains:     domains,
+		tcpPorts:    tcpPorts,
+		udpPorts:    udpPorts,
+		closed:      make(chan struct{}),
 	}
 	for _, port := range tcpPorts {
 		ln, lerr := net.Listen("tcp", fmt.Sprintf("0.0.0.0:%d", port))
@@ -350,9 +465,24 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = regStream.Close()
 
+	s.audit.record(AuditEvent{
+		Action:  "tunnel.connect",
+		Actor:   "app:" + app.ID,
+		AppID:   app.ID,
+		AppName: app.Name,
+		Remote:  remote,
+		Detail:  fmt.Sprintf("domains=%v tcp=%v udp=%v", domains, tcpPorts, udpPorts),
+	})
 	s.log.Info("tunnel connected", "app", app.Name, "domains", domains, "tcp", tcpPorts, "udp", udpPorts)
 	<-sess.CloseChan()
 	s.dropSession(as)
+	s.audit.record(AuditEvent{
+		Action:  "tunnel.disconnect",
+		Actor:   "app:" + app.ID,
+		AppID:   app.ID,
+		AppName: app.Name,
+		Remote:  remote,
+	})
 	s.log.Info("tunnel disconnected", "app", app.Name)
 }
 
@@ -420,13 +550,24 @@ func (s *Server) serveTCPListener(as *activeSession, port int, ln net.Listener) 
 			defer c.Close()
 			stream, err := as.sess.OpenStream()
 			if err != nil {
+				as.recordError("tcp open stream: " + err.Error())
+				s.totalErrors.Add(1)
 				return
 			}
 			if err := transport.WriteFrame(stream, transport.StreamHeader{Kind: "tcp", Port: port}); err != nil {
 				_ = stream.Close()
+				as.recordError("tcp header: " + err.Error())
+				s.totalErrors.Add(1)
 				return
 			}
-			transport.Bridge(c, stream)
+			as.tcpConns.Add(1)
+			s.totalTCPConns.Add(1)
+			var inBytes, outBytes atomic.Int64
+			transport.BridgeCount(c, stream, &outBytes, &inBytes)
+			as.bytesIn.Add(inBytes.Load())
+			as.bytesOut.Add(outBytes.Load())
+			s.totalBytesIn.Add(inBytes.Load())
+			s.totalBytesOut.Add(outBytes.Load())
 		}(conn)
 	}
 }
@@ -503,6 +644,10 @@ func (s *Server) serveUDPListener(as *activeSession, port int, pc net.PacketConn
 					}
 					mu.Unlock()
 					_, _ = pc.WriteTo(rb[:rn], a)
+					as.udpPkts.Add(1)
+					s.totalUDPPkts.Add(1)
+					as.bytesOut.Add(int64(rn))
+					s.totalBytesOut.Add(int64(rn))
 				}
 				_ = st.Close()
 				mu.Lock()
@@ -518,6 +663,11 @@ func (s *Server) serveUDPListener(as *activeSession, port int, pc net.PacketConn
 		mu.Unlock()
 		if err := transport.WritePacket(st, buf[:n]); err != nil {
 			_ = st.Close()
+		} else {
+			as.udpPkts.Add(1)
+			s.totalUDPPkts.Add(1)
+			as.bytesIn.Add(int64(n))
+			s.totalBytesIn.Add(int64(n))
 		}
 	}
 }
@@ -553,6 +703,11 @@ func (s *Server) handleTLSAsk(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte("ok\n"))
 		return
 	}
+	s.audit.recordThrottled("tls-denied:"+host, 60*time.Second, AuditEvent{
+		Action: "tls.ask.denied",
+		Actor:  "caddy",
+		Detail: "domain=" + host,
+	})
 	http.Error(w, "denied", http.StatusNotFound)
 }
 
@@ -575,11 +730,12 @@ func (s *Server) authApp(appID, secret string) (App, error) {
 }
 
 type appInput struct {
-	Name     string   `json:"name"`
-	Domains  []string `json:"domains"`
-	TCPPorts []string `json:"tcpPorts"`
-	UDPPorts []string `json:"udpPorts"`
-	Disabled *bool    `json:"disabled"`
+	Name             string   `json:"name"`
+	Domains          []string `json:"domains"`
+	TCPPorts         []string `json:"tcpPorts"`
+	UDPPorts         []string `json:"udpPorts"`
+	Disabled         *bool    `json:"disabled"`
+	AllowSelfDomains *bool    `json:"allowSelfDomains"`
 }
 
 type appView struct {
@@ -661,14 +817,15 @@ func (s *Server) handleCreateApp(w http.ResponseWriter, r *http.Request) {
 	}
 	ts := time.Now().Unix()
 	app := App{
-		ID:         id,
-		Name:       name,
-		SecretHash: hashSecret(secret),
-		Domains:    domains,
-		TCPPorts:   tcpPorts,
-		UDPPorts:   udpPorts,
-		CreatedAt:  ts,
-		UpdatedAt:  ts,
+		ID:               id,
+		Name:             name,
+		SecretHash:       hashSecret(secret),
+		Domains:          domains,
+		TCPPorts:         tcpPorts,
+		UDPPorts:         udpPorts,
+		AllowSelfDomains: in.AllowSelfDomains != nil && *in.AllowSelfDomains,
+		CreatedAt:        ts,
+		UpdatedAt:        ts,
 	}
 	s.apps[app.ID] = app
 	err = s.saveLocked()
@@ -678,12 +835,25 @@ func (s *Server) handleCreateApp(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 500, map[string]any{"error": err.Error()})
 		return
 	}
+	warnings := s.firewallWarnings(app.TCPPorts, app.UDPPorts)
+	s.audit.record(AuditEvent{
+		Action:  "app.create",
+		Actor:   "admin",
+		AppID:   app.ID,
+		AppName: app.Name,
+		Remote:  clientIP(r),
+		Detail:  fmt.Sprintf("domains=%v tcp=%v udp=%v", app.Domains, formatPortRanges(app.TCPPorts), formatPortRanges(app.UDPPorts)),
+	})
 	s.log.Info("app registered", "id", app.ID, "name", app.Name, "domains", app.Domains)
-	writeJSON(w, http.StatusCreated, map[string]any{
+	resp := map[string]any{
 		"app":          v,
 		"secret":       secret,
 		"clientConfig": s.renderClientConfig(app, secret),
-	})
+	}
+	if len(warnings) > 0 {
+		resp["warnings"] = warnings
+	}
+	writeJSON(w, http.StatusCreated, resp)
 }
 
 func (s *Server) handleUpdateApp(w http.ResponseWriter, r *http.Request) {
@@ -730,8 +900,12 @@ func (s *Server) handleUpdateApp(w http.ResponseWriter, r *http.Request) {
 		}
 		app.UDPPorts = udpPorts
 	}
+	wasDisabled := app.Disabled
 	if in.Disabled != nil {
 		app.Disabled = *in.Disabled
+	}
+	if in.AllowSelfDomains != nil {
+		app.AllowSelfDomains = *in.AllowSelfDomains
 	}
 	if err := s.checkConflictsLocked(id, app.Domains, app.TCPPorts, app.UDPPorts); err != nil {
 		s.mu.Unlock()
@@ -754,13 +928,32 @@ func (s *Server) handleUpdateApp(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 500, map[string]any{"error": err.Error()})
 		return
 	}
-	writeJSON(w, 200, map[string]any{"app": v})
+	action := "app.update"
+	if !wasDisabled && app.Disabled {
+		action = "app.disable"
+	} else if wasDisabled && !app.Disabled {
+		action = "app.enable"
+	}
+	s.audit.record(AuditEvent{
+		Action:  action,
+		Actor:   "admin",
+		AppID:   app.ID,
+		AppName: app.Name,
+		Remote:  clientIP(r),
+		Detail:  fmt.Sprintf("domains=%v tcp=%v udp=%v selfDomains=%t", app.Domains, formatPortRanges(app.TCPPorts), formatPortRanges(app.UDPPorts), app.AllowSelfDomains),
+	})
+	resp := map[string]any{"app": v}
+	if warnings := s.firewallWarnings(app.TCPPorts, app.UDPPorts); len(warnings) > 0 {
+		resp["warnings"] = warnings
+	}
+	writeJSON(w, 200, resp)
 }
 
 func (s *Server) handleDeleteApp(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	s.mu.Lock()
-	if _, ok := s.apps[id]; !ok {
+	app, ok := s.apps[id]
+	if !ok {
 		s.mu.Unlock()
 		writeJSON(w, 404, map[string]any{"error": "app not found"})
 		return
@@ -776,6 +969,13 @@ func (s *Server) handleDeleteApp(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 500, map[string]any{"error": err.Error()})
 		return
 	}
+	s.audit.record(AuditEvent{
+		Action:  "app.delete",
+		Actor:   "admin",
+		AppID:   app.ID,
+		AppName: app.Name,
+		Remote:  clientIP(r),
+	})
 	s.log.Info("app removed", "id", id)
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
@@ -1017,7 +1217,9 @@ func randomHex(n int) (string, error) {
 func writeJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
-	_ = json.NewEncoder(w).Encode(v)
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(v)
 }
 
 func (s *Server) load() error {

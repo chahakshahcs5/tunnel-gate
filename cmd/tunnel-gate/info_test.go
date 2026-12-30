@@ -1,0 +1,192 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestSubtractRanges(t *testing.T) {
+	pool := []PortRange{{15400, 15410}, {20000, 20005}}
+	used := []PortRange{{15400, 15401}, {15405, 15405}, {20002, 20005}}
+	got := formatPortRanges(subtractRanges(pool, used))
+	want := []string{"15402-15404", "15406-15410", "20000-20001"}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	if p := firstPort(subtractRanges(pool, used)); p != 15402 {
+		t.Fatalf("firstPort = %d, want 15402", p)
+	}
+}
+
+func TestDocsInfoSelfServiceRotateAndAuditIsolation(t *testing.T) {
+	dir := t.TempDir()
+	dataPath := filepath.Join(dir, "apps.json")
+	auditPath := filepath.Join(dir, "audit.jsonl")
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	s := newServer("127.0.0.1:0", "127.0.0.1:0", dataPath, "admin-tok", "tunnel.example.com", log)
+	s.fwTCP = []PortRange{{15400, 15410}, {20000, 20010}}
+	s.fwUDP = []PortRange{{20500, 20505}}
+	s.audit = newAuditLog(auditPath)
+
+	h := s.controlRoutes()
+	do := func(method, target, body string, hdrs map[string]string) *httptest.ResponseRecorder {
+		t.Helper()
+		var rdr io.Reader
+		if body != "" {
+			rdr = bytes.NewBufferString(body)
+		}
+		req := httptest.NewRequest(method, target, rdr)
+		for k, v := range hdrs {
+			req.Header.Set(k, v)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	admin := map[string]string{"Authorization": "Bearer admin-tok", "Content-Type": "application/json"}
+
+	// Create app A with port 3000 (outside firewall pool) -> warning returned.
+	rec := do("POST", "/api/apps", `{"name":"app-a","domains":["a.example.com"],"tcpPorts":["3000","15400-15401"]}`, admin)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create app-a: %d %s", rec.Code, rec.Body.String())
+	}
+	var createdA struct {
+		App      appView  `json:"app"`
+		Secret   string   `json:"secret"`
+		Warnings []string `json:"warnings"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &createdA)
+	if len(createdA.Warnings) == 0 || !strings.Contains(createdA.Warnings[0], "3000") {
+		t.Fatalf("expected firewall warning for port 3000, got %v", createdA.Warnings)
+	}
+
+	// Create app B with self-service domains enabled.
+	rec = do("POST", "/api/apps", `{"name":"app-b","domains":["b.example.com"],"allowSelfDomains":true}`, admin)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create app-b: %d %s", rec.Code, rec.Body.String())
+	}
+	var createdB struct {
+		App    appView `json:"app"`
+		Secret string  `json:"secret"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &createdB)
+
+	// Public docs must succeed without auth and never leak tenant domains/names.
+	for _, p := range []string{"/llms.txt", "/docs", "/openapi.json"} {
+		r := do("GET", p, "", nil)
+		if r.Code != http.StatusOK {
+			t.Fatalf("%s returned %d", p, r.Code)
+		}
+		if strings.Contains(r.Body.String(), "a.example.com") || strings.Contains(r.Body.String(), "app-a") {
+			t.Fatalf("%s leaked tenant data", p)
+		}
+	}
+
+	// /api/info requires admin and computes free/suggested ports + warnings.
+	if r := do("GET", "/api/info", "", nil); r.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on unauth /api/info, got %d", r.Code)
+	}
+	r := do("GET", "/api/info", "", admin)
+	if r.Code != http.StatusOK {
+		t.Fatalf("/api/info: %d %s", r.Code, r.Body.String())
+	}
+	var info struct {
+		SuggestedTCPPort int      `json:"suggestedTcpPort"`
+		SuggestedUDPPort int      `json:"suggestedUdpPort"`
+		Warnings         []string `json:"warnings"`
+	}
+	_ = json.Unmarshal(r.Body.Bytes(), &info)
+	if info.SuggestedTCPPort != 15402 || info.SuggestedUDPPort != 20500 {
+		t.Fatalf("unexpected suggested ports: %+v", info)
+	}
+	if len(info.Warnings) == 0 {
+		t.Fatal("expected warning in /api/info")
+	}
+
+	// Client self-service isolation.
+	authA := map[string]string{"X-Tunnel-App": createdA.App.ID, "Authorization": "Bearer " + createdA.Secret}
+	authB := map[string]string{"X-Tunnel-App": createdB.App.ID, "Authorization": "Bearer " + createdB.Secret, "Content-Type": "application/json"}
+
+	r = do("GET", "/api/me", "", authA)
+	if r.Code != http.StatusOK || strings.Contains(r.Body.String(), createdA.Secret) {
+		t.Fatalf("/api/me bad response or leaked secret: %d %s", r.Code, r.Body.String())
+	}
+	r = do("GET", "/api/me/config", "", authA)
+	if r.Code != http.StatusOK || !strings.Contains(r.Body.String(), "<YOUR_SECRET>") {
+		t.Fatalf("/api/me/config: %d %s", r.Code, r.Body.String())
+	}
+	// app-a does not have allowSelfDomains -> 403.
+	if r := do("PATCH", "/api/me/domains", `{"domains":["x.example.com"]}`, authA); r.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for app-a self domains, got %d", r.Code)
+	}
+	// app-b has allowSelfDomains -> 200 for new domain, 409 for app-a's domain.
+	if r := do("PATCH", "/api/me/domains", `{"domains":["a.example.com"]}`, authB); r.Code != http.StatusConflict {
+		t.Fatalf("expected 409 conflict on app-a domain, got %d", r.Code)
+	}
+	if r := do("PATCH", "/api/me/domains", `{"domains":["b.example.com","b2.example.com"]}`, authB); r.Code != http.StatusOK {
+		t.Fatalf("expected 200 updating app-b domains, got %d: %s", r.Code, r.Body.String())
+	}
+
+	// /api/me/events for app-a must not include app-b events.
+	r = do("GET", "/api/me/events", "", authA)
+	if r.Code != http.StatusOK || strings.Contains(r.Body.String(), createdB.App.ID) {
+		t.Fatalf("app-a events leaked app-b: %d %s", r.Code, r.Body.String())
+	}
+
+	// Rotate app-a secret -> old secret immediately stops working.
+	r = do("POST", "/api/apps/"+createdA.App.ID+"/rotate-secret", "", admin)
+	if r.Code != http.StatusOK {
+		t.Fatalf("rotate-secret: %d %s", r.Code, r.Body.String())
+	}
+	var rot struct {
+		Secret string `json:"secret"`
+	}
+	_ = json.Unmarshal(r.Body.Bytes(), &rot)
+	if rot.Secret == "" || rot.Secret == createdA.Secret {
+		t.Fatal("expected a new rotated secret")
+	}
+	if r := do("GET", "/api/me", "", authA); r.Code != http.StatusUnauthorized {
+		t.Fatalf("expected old secret rejected with 401, got %d", r.Code)
+	}
+	authA2 := map[string]string{"X-Tunnel-App": createdA.App.ID, "Authorization": "Bearer " + rot.Secret}
+	if r := do("GET", "/api/me", "", authA2); r.Code != http.StatusOK {
+		t.Fatalf("expected new secret accepted, got %d", r.Code)
+	}
+
+	// /api/audit reloads from JSONL and never contains raw secrets.
+	reloaded := newAuditLog(auditPath)
+	evs := reloaded.query("", "", 100)
+	if len(evs) < 4 {
+		t.Fatalf("expected >=4 persisted audit events, got %d", len(evs))
+	}
+	rawAudit, _ := json.Marshal(evs)
+	if strings.Contains(string(rawAudit), createdA.Secret) || strings.Contains(string(rawAudit), rot.Secret) || strings.Contains(string(rawAudit), "admin-tok") {
+		t.Fatal("audit log leaked a secret")
+	}
+
+	// /metrics requires admin.
+	if r := do("GET", "/metrics", "", nil); r.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on /metrics, got %d", r.Code)
+	}
+	if r := do("GET", "/metrics", "", admin); r.Code != http.StatusOK || !strings.Contains(r.Body.String(), "tunnelgate_apps_total 2") {
+		t.Fatalf("unexpected /metrics: %d %s", r.Code, r.Body.String())
+	}
+
+	// Self-unregister app-b -> deletes only app-b, frees its domains, leaves app-a intact.
+	if r := do("DELETE", "/api/me", "", authB); r.Code != http.StatusOK {
+		t.Fatalf("expected 200 on DELETE /api/me, got %d: %s", r.Code, r.Body.String())
+	}
+	if r := do("GET", "/api/me", "", authB); r.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 after self-unregister, got %d", r.Code)
+	}
+	if r := do("GET", "/api/me", "", authA2); r.Code != http.StatusOK {
+		t.Fatalf("app-a should remain intact after app-b unregisters, got %d", r.Code)
+	}
+}

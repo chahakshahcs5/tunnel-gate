@@ -9,9 +9,11 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"sort"
@@ -119,6 +121,8 @@ func watchConfig(ctx context.Context, path string, interval time.Duration, initi
 func main() {
 	cfgPath := flag.String("config", "tunnel-client.json", "path to JSON config file")
 	reloadInterval := flag.Duration("reload-interval", 2*time.Second, "poll interval to reload config changes (0 disables)")
+	whoami := flag.Bool("whoami", false, "print this client's registered config, live session stats, and firewall pool from /api/me and exit")
+	unregister := flag.Bool("unregister", false, "unregister this client via DELETE /api/me (removes app, drops session, frees domains/ports) and exit")
 	flag.Parse()
 
 	log := slog.New(slog.NewTextHandler(os.Stdout, nil))
@@ -126,6 +130,20 @@ func main() {
 	if err != nil {
 		log.Error("load config", "path", *cfgPath, "err", err)
 		os.Exit(1)
+	}
+	if *whoami {
+		if err := runClientAPI(cfg, http.MethodGet, "/api/me"); err != nil {
+			log.Error("whoami failed", "err", err)
+			os.Exit(1)
+		}
+		return
+	}
+	if *unregister {
+		if err := runClientAPI(cfg, http.MethodDelete, "/api/me"); err != nil {
+			log.Error("unregister failed", "err", err)
+			os.Exit(1)
+		}
+		return
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -367,4 +385,47 @@ func normalizeHost(raw string) string {
 		h = host
 	}
 	return strings.TrimSuffix(h, ".")
+}
+
+func runClientAPI(cfg Config, method, path string) error {
+	u, err := url.Parse(cfg.Server)
+	if err != nil {
+		return err
+	}
+	switch u.Scheme {
+	case "wss":
+		u.Scheme = "https"
+	case "ws":
+		u.Scheme = "http"
+	}
+	u.Path = strings.TrimSuffix(u.Path, "/connect") + path
+	u.RawQuery = ""
+	req, err := http.NewRequest(method, u.String(), nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("X-Tunnel-App", cfg.AppID)
+	req.Header.Set("Authorization", "Bearer "+cfg.Secret)
+	client := &http.Client{Timeout: 15 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	var pretty any
+	if err := json.Unmarshal(body, &pretty); err == nil {
+		if b, err := json.MarshalIndent(pretty, "", "  "); err == nil {
+			fmt.Println(string(b))
+			return nil
+		}
+	}
+	fmt.Println(strings.TrimSpace(string(body)))
+	return nil
 }

@@ -22,10 +22,42 @@ Internet
 ```
 
 ## Server endpoints
-- `GET  /healthz` — health + registered/online counts
-- `GET  /connect` — WSS tunnel endpoint (`X-Tunnel-App`, `Authorization: Bearer <secret>`)
-- `GET  /tls-ask?domain=<host>` — loopback-only Caddy `on_demand_tls` gate
-- `GET/POST/PATCH/DELETE /api/apps[/{id}]` — registration API (`Authorization: Bearer <admin_token>`)
+
+### Public (no auth)
+- `GET /healthz` — health + registered/online counts
+- `GET /llms.txt` (alias `GET /docs`) — Markdown guide for humans and AI agents (no tenant data)
+- `GET /openapi.json` — OpenAPI 3.1 schema
+- `GET /` — JSON discovery index
+
+### Tunnel & TLS
+- `GET /connect` — WSS tunnel endpoint (`X-Tunnel-App`, `Authorization: Bearer <secret>`)
+- `GET /tls-ask?domain=<host>` — loopback-only Caddy `on_demand_tls` gate
+
+### Client self-service (`X-Tunnel-App` + `Authorization: Bearer <app-secret>`)
+- `GET /api/me` — own app config, live session stats, gateway firewall pool, warnings
+- `GET /api/me/config` — ready-to-save `tunnel-client.json` template (secret redacted)
+- `GET /api/me/events?limit=50` — caller's own recent audit/error events
+- `PATCH /api/me/domains` — update own domains (only if admin enabled `allowSelfDomains: true`)
+- `DELETE /api/me` — unregister self (deletes app, drops live session, frees domains/ports)
+
+### Admin (`Authorization: Bearer <admin_token>`)
+- `GET /api/info` — gateway metadata, firewall pool, used/free/suggested ports, warnings
+- `GET /api/sessions` — live tunnels with request/connection/packet/byte/error counters
+- `GET /api/audit?app=<id>&action=<name>&limit=100` — filtered audit log (ring buffer + rotating `audit.jsonl`)
+- `GET /metrics` — Prometheus text metrics
+- `GET/POST/PATCH/DELETE /api/apps[/{id}]` — registration API (`POST`/`PATCH` include `warnings` for ports outside `-firewall-*-ports`)
+- `POST /api/apps/{id}/rotate-secret` — rotate secret, drop old session, return new secret once
+- `POST /api/apps/{id}/disconnect` — drop live session without deleting/disabling
+
+### Key server flags
+- `-firewall-tcp-ports` / `-firewall-udp-ports` — comma-separated pre-opened firewall port ranges (e.g. `15400-16499,20000-20499`) used by `/api/info` free-port math and `POST`/`PATCH` warnings
+- `-audit-log` — JSONL audit log path (defaults to `audit.jsonl` beside `-data`; rotates at 5 MiB)
+
+## Client CLI flags
+- `-config <path>` — path to `tunnel-client.json`
+- `-reload-interval <dur>` — auto-reload polling interval (default `2s`; `0` disables)
+- `-whoami` — print this client's `/api/me` config, live stats, and firewall pool and exit
+- `-unregister` — call `DELETE /api/me` to remove this client's registration and exit
 
 ## Register an app
 
