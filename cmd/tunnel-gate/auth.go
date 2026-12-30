@@ -701,6 +701,10 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request, c
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "role must be user or admin"})
 			return
 		}
+		if c.User != nil && c.User.ID == id && role != "admin" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "cannot demote your own account"})
+			return
+		}
 		u.Role = role
 	}
 	if in.MaxApps != nil && *in.MaxApps >= 0 {
@@ -713,7 +717,21 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request, c
 		u.MaxCustomDomains = *in.MaxCustomDomains
 	}
 	if in.Disabled != nil {
+		if *in.Disabled && c.User != nil && c.User.ID == id {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "cannot suspend your own account"})
+			return
+		}
 		u.Disabled = *in.Disabled
+	}
+	if u.Disabled || u.Role != "admin" {
+		if orig, oerr := s.getUserByID(id); oerr == nil && orig.Role == "admin" && !orig.Disabled {
+			var otherAdmins int
+			_ = s.db.QueryRow(`SELECT COUNT(*) FROM users WHERE role = 'admin' AND disabled = 0 AND id <> ?`, id).Scan(&otherAdmins)
+			if otherAdmins == 0 {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "cannot suspend or demote the last enabled admin"})
+				return
+			}
+		}
 	}
 	if err := s.updateUser(u); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})

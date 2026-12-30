@@ -186,8 +186,28 @@ func (s *Server) handleAudit(w http.ResponseWriter, r *http.Request) {
 			limit = n
 		}
 	}
-	events := s.audit.query(strings.TrimSpace(q.Get("app")), strings.TrimSpace(q.Get("action")), limit)
-	writeJSON(w, http.StatusOK, map[string]any{"events": events})
+	offset := 0
+	if raw := q.Get("offset"); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n >= 0 {
+			offset = n
+		}
+	}
+	res := s.audit.queryFiltered(auditFilter{
+		App:    q.Get("app"),
+		Action: q.Get("action"),
+		Actor:  q.Get("actor"),
+		Query:  q.Get("q"),
+		Sort:   q.Get("sort"),
+		Limit:  limit,
+		Offset: offset,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"events":  res.Events,
+		"total":   res.Total,
+		"actions": res.Actions,
+		"limit":   limit,
+		"offset":  offset,
+	})
 }
 
 func (s *Server) handleMe(w http.ResponseWriter, _ *http.Request, app App) {

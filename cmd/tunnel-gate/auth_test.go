@@ -199,10 +199,33 @@ func TestSQLiteAuthMigrationRBACAndQuotas(t *testing.T) {
 		t.Fatalf("break-glass /api/info failed: %d %s", r.Code, r.Body.String())
 	}
 
-	// Audit log stored in SQLite has setup/signup/app.create and zero leaked secrets.
+	// Admin cannot suspend or demote themselves (or the last enabled admin).
+	if r := do("PATCH", "/api/admin/users/"+createdAdminID(t, s), `{"disabled":true}`, csrf, adminCookie); r.Code != 400 {
+		t.Fatalf("expected 400 preventing admin self-suspend, got %d: %s", r.Code, r.Body.String())
+	}
+
+	// Audit log stored in SQLite supports filter, search, sort, and pagination with zero leaked secrets.
+	page1 := s.audit.queryFiltered(auditFilter{Limit: 2, Offset: 0, Sort: "oldest"})
+	page2 := s.audit.queryFiltered(auditFilter{Limit: 2, Offset: 2, Sort: "oldest"})
+	if page1.Total < 4 || len(page1.Events) != 2 || len(page2.Events) != 2 || len(page1.Actions) == 0 {
+		t.Fatalf("unexpected paginated audit result: total=%d p1=%d p2=%d actions=%v", page1.Total, len(page1.Events), len(page2.Events), page1.Actions)
+	}
+	searched := s.audit.queryFiltered(auditFilter{Query: "alice", Limit: 50})
+	if len(searched.Events) == 0 {
+		t.Fatalf("expected search for alice to match audit events")
+	}
 	evs := s.audit.query("", "", 50)
 	rawEvs, _ := json.Marshal(evs)
 	if len(evs) < 4 || strings.Contains(string(rawEvs), "password123") || strings.Contains(string(rawEvs), patResp.Token) {
 		t.Fatalf("unexpected audit events: %d %s", len(evs), string(rawEvs))
 	}
+}
+
+func createdAdminID(t *testing.T, s *Server) string {
+	t.Helper()
+	u, err := s.getUserByLogin("admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return u.ID
 }

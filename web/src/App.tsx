@@ -143,7 +143,7 @@ export default function App() {
         {tab === 'keys' ? (
           <KeysDocsView panelHost={auth.panelHost} />
         ) : tab === 'admin' && auth.isAdmin ? (
-          <AdminView />
+          <AdminView currentUserId={auth.user?.id} />
         ) : selectedApp ? (
           <TunnelDetail
             app={selectedApp}
