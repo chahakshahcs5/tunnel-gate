@@ -165,7 +165,7 @@ Use this when clients cannot use port `443` TLS (older DB URLs without a helper,
 
 ---
 
-## 6. Personal API Tokens & Automation (CI / AI Agents)
+## 8. Personal API Tokens & Automation (CI / AI Agents)
 
 1. Open **API & Docs** in the Web UI and create a personal API token (`tg_pat_...`).
 2. Tokens inherit **your** role and quotas — never put the global `admin_token` into client scripts or AI agents.
@@ -175,7 +175,7 @@ Use this when clients cannot use port `443` TLS (older DB URLs without a helper,
 
 ---
 
-## 7. Server Flags & Running `:443` as Non-Root
+## 9. Server Flags & Running `:443` as Non-Root
 
 | Flag | Default | Purpose |
 |---|---|---|
@@ -200,7 +200,7 @@ CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 
 ---
 
-## 8. Troubleshooting
+## 10. Troubleshooting
 
 | Symptom | Cause | Fix |
 |---|---|---|

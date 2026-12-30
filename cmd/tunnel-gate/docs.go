@@ -128,7 +128,7 @@ flowchart LR
 
 ### Client self-service (X-Tunnel-App + Bearer <app-secret>)
 - GET /api/me           -> own config, live session stats, gateway firewall ranges (plus free ports if allowSelfPorts)
-- PATCH /api/me         -> update own name, domains (if allowSelfDomains), and in-pool tcpPorts/udpPorts (if allowSelfPorts, capped by maxSelfPorts default 16)
+- PATCH /api/me         -> update own name, domains (if allowSelfDomains), and in-pool tcpPorts/udpPorts (if allowSelfPorts, capped by maxSelfPorts default %d)
 - GET /api/me/config    -> tunnel-client.json template (secret redacted)
 - GET /api/me/events    -> own recent audit/error events (?limit=50)
 - PATCH /api/me/domains -> update own domains (only if admin set allowSelfDomains: true)
@@ -168,7 +168,7 @@ flowchart LR
 - **502 (malformed HTTP status code):** Your target replied raw non-HTTP bytes to an HTTPS request; use a raw TCP port instead or run an HTTP server.
 - **TCP/UDP port timeout despite tunnel-gate listening:** The port is outside the OS firewall or cloud NSG/security group. Check warnings in /api/info.
 - **409 overlap / conflict:** Another app already owns that domain or port range. Pick from freeTcpPorts / freeUdpPorts in /api/info.
-`, defaultDom, panel, panel, panel, version, fwTCP, fwUDP, tcpEx, panel, tcpExRange, udpExRange, panel, tcpEx, tcpEx)
+`, defaultDom, panel, panel, panel, version, fwTCP, fwUDP, tcpEx, panel, tcpExRange, udpExRange, panel, tcpEx, tcpEx, defaultFreeMaxPorts)
 
 	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
@@ -262,7 +262,7 @@ func (s *Server) handleOpenAPI(w http.ResponseWriter, _ *http.Request) {
 						"disabled":         map[string]any{"type": "boolean"},
 						"allowSelfDomains": map[string]any{"type": "boolean"},
 						"allowSelfPorts":   map[string]any{"type": "boolean"},
-						"maxSelfPorts":     map[string]any{"type": "integer", "description": "Max total TCP+UDP ports allowed via PATCH /api/me (default 16)"},
+						"maxSelfPorts":     map[string]any{"type": "integer", "description": fmt.Sprintf("Max total TCP+UDP ports allowed via PATCH /api/me (default %d)", defaultFreeMaxPorts)},
 					},
 				},
 				"MePatchInput": map[string]any{
