@@ -121,19 +121,20 @@ func TestAdminReleaseIPv6(t *testing.T) {
 	}
 
 	// Live WebSocket session tcpBinds are reported in bindings and block release.
-	addrs = []string{"2603:db8::1", "2603:db8::3"}
+	addrs = []string{"2603:db8::0", "2603:db8::1"}
 	s.primaryIPv6Fn = func() map[string]bool { return map[string]bool{"2603:db8::1": true} }
 	s.sessions["sess-1"] = &activeSession{
 		appID:    "sess-1",
 		appName:  "live-dns",
-		tcpBinds: []portBind{{Port: 53, BindIP: "2603:db8::3"}},
+		tcpBinds: []portBind{{Port: 53, BindIP: "2603:db8::0"}},
 	}
 	if r := do(http.MethodGet, "/api/admin/ipv6"); r.Code != http.StatusOK ||
 		!bytes.Contains(r.Body.Bytes(), []byte(`"appName":"live-dns"`)) ||
-		!bytes.Contains(r.Body.Bytes(), []byte(`"primaryAddresses":["2603:db8::1"]`)) {
-		t.Fatalf("expected live session binding and primaryAddresses in GET /api/admin/ipv6, got %d %s", r.Code, r.Body.String())
+		!bytes.Contains(r.Body.Bytes(), []byte(`"primaryAddresses":["2603:db8::1"]`)) ||
+		!bytes.Contains(r.Body.Bytes(), []byte(`"addresses":["2603:db8::1","2603:db8::0"]`)) {
+		t.Fatalf("expected primary sorted first and live session binding in GET /api/admin/ipv6, got %d %s", r.Code, r.Body.String())
 	}
-	if r := do(http.MethodDelete, "/api/admin/ipv6/"+url.PathEscape("2603:db8::3")); r.Code != http.StatusConflict {
+	if r := do(http.MethodDelete, "/api/admin/ipv6/"+url.PathEscape("2603:db8::0")); r.Code != http.StatusConflict {
 		t.Fatalf("expected 409 for live-session-bound ipv6, got %d %s", r.Code, r.Body.String())
 	}
 	// Primary IPv6 is blocked even when another secondary IPv6 exists and nothing is bound.

@@ -304,18 +304,6 @@ func (s *Server) primaryIPv6Set() map[string]bool {
 	return out
 }
 
-func (s *Server) primaryIPv6List(attached []string) []string {
-	pset := s.primaryIPv6Set()
-	var out []string
-	for _, ip := range attached {
-		if pset[ip] {
-			out = append(out, ip)
-		}
-	}
-	sort.Strings(out)
-	return out
-}
-
 // handleMeAllocateBindIP returns a free global IPv6 on the gateway for binding
 // a shared port (e.g. :53, :22, :5432), provisioning a new secondary IPv6 via
 // -ipv6-provision-cmd when all existing addresses are already occupied.
@@ -361,9 +349,28 @@ func (s *Server) handleMeAllocateBindIP(w http.ResponseWriter, r *http.Request, 
 	})
 }
 
+func sortIPv6PrimaryFirst(addrs []string, pset map[string]bool) []string {
+	out := append([]string(nil), addrs...)
+	sort.Slice(out, func(i, j int) bool {
+		pi, pj := pset[out[i]], pset[out[j]]
+		if pi != pj {
+			return pi
+		}
+		return out[i] < out[j]
+	})
+	return out
+}
+
 func (s *Server) handleAdminListIPv6(w http.ResponseWriter, _ *http.Request, _ caller) {
-	addrs := s.hostIPv6List()
-	primary := s.primaryIPv6List(addrs)
+	rawAddrs := s.hostIPv6List()
+	pset := s.primaryIPv6Set()
+	addrs := sortIPv6PrimaryFirst(rawAddrs, pset)
+	var primary []string
+	for _, ip := range addrs {
+		if pset[ip] {
+			primary = append(primary, ip)
+		}
+	}
 	s.mu.RLock()
 	bindings := s.collectBindingsLocked()
 	s.mu.RUnlock()
@@ -390,7 +397,7 @@ func (s *Server) handleAdminProvisionIPv6(w http.ResponseWriter, r *http.Request
 		Remote: clientIP(r),
 		Detail: "manual ip=" + ip,
 	})
-	writeJSON(w, http.StatusCreated, map[string]any{"ip": ip, "addresses": s.hostIPv6List()})
+	writeJSON(w, http.StatusCreated, map[string]any{"ip": ip, "addresses": sortIPv6PrimaryFirst(s.hostIPv6List(), s.primaryIPv6Set())})
 }
 
 func releaseHostIPv6(ctx context.Context, cmdPath, ipStr string) error {
@@ -485,5 +492,5 @@ func (s *Server) handleAdminReleaseIPv6(w http.ResponseWriter, r *http.Request, 
 		Remote: clientIP(r),
 		Detail: "ip=" + ipStr,
 	})
-	writeJSON(w, http.StatusOK, map[string]any{"ip": ipStr, "addresses": s.hostIPv6List()})
+	writeJSON(w, http.StatusOK, map[string]any{"ip": ipStr, "addresses": sortIPv6PrimaryFirst(s.hostIPv6List(), s.primaryIPv6Set())})
 }

@@ -374,7 +374,11 @@ export function AdminView({ currentUserId }: { currentUserId?: string }) {
               <div className="flex flex-wrap gap-1.5">
                 {ipv6Pool.addresses.length === 0 ? (
                   <span className="text-slate-400">No global IPv6 addresses detected on host.</span>
-                ) : ipv6Pool.addresses.map(ip => {
+                ) : [...ipv6Pool.addresses].sort((a, b) => {
+                  const pa = (ipv6Pool.primaryAddresses || []).includes(a) ? 0 : 1
+                  const pb = (ipv6Pool.primaryAddresses || []).includes(b) ? 0 : 1
+                  return pa !== pb ? pa - pb : a.localeCompare(b)
+                }).map(ip => {
                   const isPrimary = (ipv6Pool.primaryAddresses || []).includes(ip)
                   const bound = (ipv6Pool.bindings || []).filter(b => b.bindIP === ip)
                   const boundLabel = bound.length > 0
