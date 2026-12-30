@@ -3,8 +3,21 @@ package main
 import (
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 )
+
+func examplePortAndRange(pool []PortRange, fallbackStart int) (int, string) {
+	if len(pool) > 0 {
+		start := pool[0].Start
+		end := min(pool[0].End, start+5)
+		if end > start {
+			return start, fmt.Sprintf("%d-%d", start, end)
+		}
+		return start, strconv.Itoa(start)
+	}
+	return fallbackStart, fmt.Sprintf("%d-%d", fallbackStart, fallbackStart+5)
+}
 
 func (s *Server) handleLLMsTxt(w http.ResponseWriter, _ *http.Request) {
 	panel := s.reservedHost
@@ -19,6 +32,9 @@ func (s *Server) handleLLMsTxt(w http.ResponseWriter, _ *http.Request) {
 	if len(s.fwUDP) > 0 {
 		fwUDP = strings.Join(formatPortRanges(s.fwUDP), ", ")
 	}
+	tcpEx, tcpExRange := examplePortAndRange(s.fwTCP, 20000)
+	_, udpExRange := examplePortAndRange(s.fwUDP, 20500)
+
 	doc := fmt.Sprintf(`# tunnel-gate
 
 Multi-domain, multi-app reverse tunnel gateway (WebSocket + yamux behind Caddy).
@@ -41,9 +57,9 @@ Expose local HTTP/HTTPS/WebSocket apps, raw TCP services, and UDP ports without 
 
 2. **Raw TCP & UDP (databases, SSH, game servers, plain sockets):**
    - Plain TCP/UDP carry NO hostname on the wire, so each exposed service needs a unique publicPort.
-   - publicPort (on the gateway) and target (on your machine) are independent: e.g. publicPort 21000 -> target 127.0.0.1:3000.
-   - Always check GET /api/info (admin) or GET /api/me (client) for open firewall ranges and free ports.
-   - Ports outside the gateway's firewall pool will trigger a warning on POST/PATCH /api/apps and remain unreachable until opened in the OS firewall and cloud security group.
+   - publicPort (on the gateway) and target (on your machine) are independent: e.g. publicPort %d -> target 127.0.0.1:3000.
+   - Always check GET /api/info (admin) or GET /api/me (client with allowSelfPorts) for freeTcpPorts / freeUdpPorts before registering; never assume an example port is unassigned.
+   - Ports outside the gateway's firewall pool trigger a warning on POST/PATCH /api/apps (and are rejected with 400 on PATCH /api/me) until opened in the OS firewall and cloud security group.
 
 3. **Authentication:**
    - **Admin endpoints:** Authorization: Bearer <admin-token>
@@ -52,9 +68,9 @@ Expose local HTTP/HTTPS/WebSocket apps, raw TCP services, and UDP ports without 
 
 ## Client Setup (3 Steps)
 
-1. Register once (admin):
+1. Register once (admin) — substitute free ranges from GET /api/info:
    POST https://%s/api/apps
-   Body: {"name":"my-app","domains":["my-app.example.com"],"tcpPorts":["21000-21005"],"udpPorts":[]}
+   Body: {"name":"my-app","domains":["my-app.example.com"],"tcpPorts":["%s"],"udpPorts":["%s"]}
    Response includes app, secret (shown once), clientConfig, and warnings (if any port is outside the firewall pool).
 
 2. Save clientConfig to tunnel-client.json and run:
@@ -62,10 +78,12 @@ Expose local HTTP/HTTPS/WebSocket apps, raw TCP services, and UDP ports without 
    - tunnel-client polls tunnel-client.json every 2s (-reload-interval) and reconnects immediately on route changes.
    - Check your registration & live status from the client side with:
      tunnel-client -config tunnel-client.json -whoami
+   - Unregister yourself from the client side with:
+     tunnel-client -config tunnel-client.json -unregister
 
 3. Connect:
    - HTTP/HTTPS: https://my-app.example.com
-   - Raw TCP: my-app.example.com:21000 (or gateway IP:21000)
+   - Raw TCP: my-app.example.com:%d (or gateway IP:%d)
 
 ## Endpoints
 
@@ -75,25 +93,25 @@ Expose local HTTP/HTTPS/WebSocket apps, raw TCP services, and UDP ports without 
 - GET /openapi.json    -> OpenAPI 3.1 schema
 
 ### Client self-service (X-Tunnel-App + Bearer <app-secret>)
-- GET /api/me          -> own config, live session stats, gateway firewall ranges
-- GET /api/me/config   -> tunnel-client.json template (secret redacted)
-- GET /api/me/events   -> own recent audit/error events (?limit=50)
+- GET /api/me           -> own config, live session stats, gateway firewall ranges (plus free ports if allowSelfPorts)
 - PATCH /api/me         -> update own name, domains (if allowSelfDomains), and in-pool tcpPorts/udpPorts (if allowSelfPorts, capped by maxSelfPorts default 16)
+- GET /api/me/config    -> tunnel-client.json template (secret redacted)
+- GET /api/me/events    -> own recent audit/error events (?limit=50)
 - PATCH /api/me/domains -> update own domains (only if admin set allowSelfDomains: true)
 - DELETE /api/me        -> unregister yourself (deletes app, drops session, frees domains/ports)
 
 ### Admin (Bearer <admin-token>)
-- GET /api/info                  -> gateway info, firewall pool, used/free/suggested ports, warnings
-- GET /api/sessions              -> live tunnels with byte/request/error counters
-- GET /api/audit                 -> audit log (?app=<id>&action=<name>&limit=100)
-- GET /api/apps                  -> list registered apps
-- POST /api/apps                 -> create app (returns secret once + clientConfig + warnings)
-- GET /api/apps/{id}             -> get app details
-- PATCH /api/apps/{id}           -> update name, domains, tcpPorts, udpPorts, disabled, allowSelfDomains, allowSelfPorts, maxSelfPorts
-- DELETE /api/apps/{id}          -> delete app and drop live session
+- GET /api/info                     -> gateway info, firewall pool, used/free/suggested ports, warnings
+- GET /api/sessions                 -> live tunnels with byte/request/error counters
+- GET /api/audit                    -> audit log (?app=<id>&action=<name>&limit=100)
+- GET /api/apps                     -> list registered apps
+- POST /api/apps                    -> create app (returns secret once + clientConfig + warnings)
+- GET /api/apps/{id}                -> get app details
+- PATCH /api/apps/{id}              -> update name, domains, tcpPorts, udpPorts, disabled, allowSelfDomains, allowSelfPorts, maxSelfPorts
+- DELETE /api/apps/{id}             -> delete app and drop live session
 - POST /api/apps/{id}/rotate-secret -> rotate secret, drop old session, return new secret once
-- POST /api/apps/{id}/disconnect -> drop live session without deleting/disabling
-- GET /metrics                   -> Prometheus text metrics
+- POST /api/apps/{id}/disconnect    -> drop live session without deleting/disabling
+- GET /metrics                      -> Prometheus text metrics
 
 ## Common Errors
 
@@ -102,7 +120,7 @@ Expose local HTTP/HTTPS/WebSocket apps, raw TCP services, and UDP ports without 
 - **502 (malformed HTTP status code):** Your target replied raw non-HTTP bytes to an HTTPS request; use a raw TCP port instead or run an HTTP server.
 - **TCP/UDP port timeout despite tunnel-gate listening:** The port is outside the OS firewall or cloud NSG/security group. Check warnings in /api/info.
 - **409 overlap / conflict:** Another app already owns that domain or port range. Pick from freeTcpPorts / freeUdpPorts in /api/info.
-`, panel, panel, panel, version, fwTCP, fwUDP, panel)
+`, panel, panel, panel, version, fwTCP, fwUDP, tcpEx, panel, tcpExRange, udpExRange, tcpEx, tcpEx)
 
 	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
@@ -115,6 +133,27 @@ func (s *Server) handleOpenAPI(w http.ResponseWriter, _ *http.Request) {
 	if s.reservedHost == "" {
 		serverURL = "http://" + s.addr
 	}
+	_, tcpExRange := examplePortAndRange(s.fwTCP, 20000)
+	_, udpExRange := examplePortAndRange(s.fwUDP, 20500)
+
+	jsonContent := func(ref string) map[string]any {
+		return map[string]any{
+			"content": map[string]any{
+				"application/json": map[string]any{"schema": map[string]any{"$ref": ref}},
+			},
+		}
+	}
+	errResp := func(desc string) map[string]any {
+		return map[string]any{"description": desc, "content": map[string]any{"application/json": map[string]any{"schema": map[string]any{"$ref": "#/components/schemas/ErrorResponse"}}}}
+	}
+	okResp := func(desc, ref string) map[string]any {
+		r := jsonContent(ref)
+		r["description"] = desc
+		return r
+	}
+	appSec := []any{map[string]any{"AppID": []any{}, "AppSecret": []any{}}}
+	adminSec := []any{map[string]any{"AdminBearer": []any{}}}
+
 	spec := map[string]any{
 		"openapi": "3.1.0",
 		"info": map[string]any{
@@ -137,48 +176,268 @@ func (s *Server) handleOpenAPI(w http.ResponseWriter, _ *http.Request) {
 						"end":   map[string]any{"type": "integer"},
 					},
 				},
+				"App": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"id":               map[string]any{"type": "string"},
+						"name":             map[string]any{"type": "string"},
+						"domains":          map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+						"tcpPorts":         map[string]any{"type": "array", "items": map[string]any{"$ref": "#/components/schemas/PortRange"}},
+						"udpPorts":         map[string]any{"type": "array", "items": map[string]any{"$ref": "#/components/schemas/PortRange"}},
+						"disabled":         map[string]any{"type": "boolean"},
+						"allowSelfDomains": map[string]any{"type": "boolean"},
+						"allowSelfPorts":   map[string]any{"type": "boolean"},
+						"maxSelfPorts":     map[string]any{"type": "integer"},
+						"online":           map[string]any{"type": "boolean"},
+						"createdAt":        map[string]any{"type": "integer"},
+						"updatedAt":        map[string]any{"type": "integer"},
+					},
+				},
 				"AppInput": map[string]any{
 					"type": "object",
 					"properties": map[string]any{
 						"name":             map[string]any{"type": "string"},
 						"domains":          map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-						"tcpPorts":         map[string]any{"type": "array", "items": map[string]any{"type": "string", "example": "21000-21005"}},
-						"udpPorts":         map[string]any{"type": "array", "items": map[string]any{"type": "string", "example": "22000-22005"}},
+						"tcpPorts":         map[string]any{"type": "array", "items": map[string]any{"type": "string", "example": tcpExRange}},
+						"udpPorts":         map[string]any{"type": "array", "items": map[string]any{"type": "string", "example": udpExRange}},
 						"disabled":         map[string]any{"type": "boolean"},
 						"allowSelfDomains": map[string]any{"type": "boolean"},
 						"allowSelfPorts":   map[string]any{"type": "boolean"},
 						"maxSelfPorts":     map[string]any{"type": "integer", "description": "Max total TCP+UDP ports allowed via PATCH /api/me (default 16)"},
 					},
 				},
+				"MePatchInput": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"name":     map[string]any{"type": "string"},
+						"domains":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Requires allowSelfDomains=true"},
+						"tcpPorts": map[string]any{"type": "array", "items": map[string]any{"type": "string", "example": tcpExRange}, "description": "Requires allowSelfPorts=true; must be inside firewallTcpPorts"},
+						"udpPorts": map[string]any{"type": "array", "items": map[string]any{"type": "string", "example": udpExRange}, "description": "Requires allowSelfPorts=true; must be inside firewallUdpPorts"},
+					},
+				},
+				"DomainsInput": map[string]any{
+					"type":     "object",
+					"required": []string{"domains"},
+					"properties": map[string]any{
+						"domains": map[string]any{"type": "array", "items": map[string]any{"type": "string", "example": "app.example.com"}},
+					},
+				},
+				"ErrorResponse": map[string]any{
+					"type":       "object",
+					"properties": map[string]any{"error": map[string]any{"type": "string"}},
+				},
+				"OKResponse": map[string]any{
+					"type":       "object",
+					"properties": map[string]any{"ok": map[string]any{"type": "boolean"}},
+				},
+				"HealthResponse": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"ok":     map[string]any{"type": "boolean"},
+						"apps":   map[string]any{"type": "integer"},
+						"online": map[string]any{"type": "integer"},
+					},
+				},
+				"AppResponse": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"app":      map[string]any{"$ref": "#/components/schemas/App"},
+						"warnings": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					},
+				},
+				"AppCreatedResponse": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"app":          map[string]any{"$ref": "#/components/schemas/App"},
+						"secret":       map[string]any{"type": "string"},
+						"clientConfig": map[string]any{"type": "object"},
+						"warnings":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					},
+				},
+				"AppListResponse": map[string]any{
+					"type":       "object",
+					"properties": map[string]any{"apps": map[string]any{"type": "array", "items": map[string]any{"$ref": "#/components/schemas/App"}}},
+				},
+				"Session": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"appId":        map[string]any{"type": "string"},
+						"appName":      map[string]any{"type": "string"},
+						"remoteAddr":   map[string]any{"type": "string"},
+						"connectedAt":  map[string]any{"type": "integer"},
+						"uptimeSec":    map[string]any{"type": "integer"},
+						"domains":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+						"tcpPorts":     map[string]any{"type": "array", "items": map[string]any{"type": "integer"}},
+						"udpPorts":     map[string]any{"type": "array", "items": map[string]any{"type": "integer"}},
+						"httpRequests": map[string]any{"type": "integer"},
+						"tcpConns":     map[string]any{"type": "integer"},
+						"udpPackets":   map[string]any{"type": "integer"},
+						"bytesIn":      map[string]any{"type": "integer"},
+						"bytesOut":     map[string]any{"type": "integer"},
+						"lastError":    map[string]any{"type": "string"},
+						"lastErrorAt":  map[string]any{"type": "integer"},
+					},
+				},
+				"SessionsResponse": map[string]any{
+					"type":       "object",
+					"properties": map[string]any{"sessions": map[string]any{"type": "array", "items": map[string]any{"$ref": "#/components/schemas/Session"}}},
+				},
+				"AuditEvent": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"ts":      map[string]any{"type": "integer"},
+						"action":  map[string]any{"type": "string"},
+						"actor":   map[string]any{"type": "string"},
+						"appId":   map[string]any{"type": "string"},
+						"appName": map[string]any{"type": "string"},
+						"remote":  map[string]any{"type": "string"},
+						"detail":  map[string]any{"type": "string"},
+					},
+				},
+				"AuditResponse": map[string]any{
+					"type":       "object",
+					"properties": map[string]any{"events": map[string]any{"type": "array", "items": map[string]any{"$ref": "#/components/schemas/AuditEvent"}}},
+				},
+				"InfoResponse": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"version":          map[string]any{"type": "string"},
+						"panelHost":        map[string]any{"type": "string"},
+						"connectUrl":       map[string]any{"type": "string"},
+						"uptimeSec":        map[string]any{"type": "integer"},
+						"appsTotal":        map[string]any{"type": "integer"},
+						"sessionsOnline":   map[string]any{"type": "integer"},
+						"firewallTcpPorts": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+						"firewallUdpPorts": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+						"usedTcpPorts":     map[string]any{"type": "array", "items": map[string]any{"type": "object"}},
+						"usedUdpPorts":     map[string]any{"type": "array", "items": map[string]any{"type": "object"}},
+						"freeTcpPorts":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+						"freeUdpPorts":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+						"suggestedTcpPort": map[string]any{"type": "integer"},
+						"suggestedUdpPort": map[string]any{"type": "integer"},
+						"domains":          map[string]any{"type": "array", "items": map[string]any{"type": "object"}},
+						"warnings":         map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					},
+				},
+				"MeResponse": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"app":              map[string]any{"$ref": "#/components/schemas/App"},
+						"online":           map[string]any{"type": "boolean"},
+						"session":          map[string]any{"$ref": "#/components/schemas/Session"},
+						"panelHost":        map[string]any{"type": "string"},
+						"connectUrl":       map[string]any{"type": "string"},
+						"firewallTcpPorts": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+						"firewallUdpPorts": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+						"warnings":         map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+						"maxSelfPorts":     map[string]any{"type": "integer"},
+						"freeTcpPorts":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+						"freeUdpPorts":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+						"suggestedTcpPort": map[string]any{"type": "integer"},
+						"suggestedUdpPort": map[string]any{"type": "integer"},
+					},
+				},
 			},
 		},
 		"paths": map[string]any{
-			"/healthz":        map[string]any{"get": map[string]any{"summary": "Health check"}},
-			"/llms.txt":       map[string]any{"get": map[string]any{"summary": "Markdown guide for users and AI agents"}},
-			"/openapi.json":   map[string]any{"get": map[string]any{"summary": "OpenAPI 3.1 schema"}},
-			"/api/info":       map[string]any{"get": map[string]any{"summary": "Gateway info, firewall pool, used/free/suggested ports, warnings", "security": []any{map[string]any{"AdminBearer": []any{}}}}},
-			"/api/sessions":   map[string]any{"get": map[string]any{"summary": "Active tunnel sessions with live counters", "security": []any{map[string]any{"AdminBearer": []any{}}}}},
-			"/api/audit":      map[string]any{"get": map[string]any{"summary": "Filtered audit log", "security": []any{map[string]any{"AdminBearer": []any{}}}}},
-			"/metrics":        map[string]any{"get": map[string]any{"summary": "Prometheus metrics", "security": []any{map[string]any{"AdminBearer": []any{}}}}},
+			"/healthz":      map[string]any{"get": map[string]any{"summary": "Health check", "responses": map[string]any{"200": okResp("Healthy", "#/components/schemas/HealthResponse")}}},
+			"/llms.txt":     map[string]any{"get": map[string]any{"summary": "Markdown guide for users and AI agents", "responses": map[string]any{"200": map[string]any{"description": "Markdown guide"}}}},
+			"/openapi.json": map[string]any{"get": map[string]any{"summary": "OpenAPI 3.1 schema", "responses": map[string]any{"200": map[string]any{"description": "OpenAPI JSON"}}}},
+			"/api/info": map[string]any{"get": map[string]any{
+				"summary":   "Gateway info, firewall pool, used/free/suggested ports, warnings",
+				"security":  adminSec,
+				"responses": map[string]any{"200": okResp("Gateway info", "#/components/schemas/InfoResponse"), "401": errResp("Unauthorized")},
+			}},
+			"/api/sessions": map[string]any{"get": map[string]any{
+				"summary":   "Active tunnel sessions with live counters",
+				"security":  adminSec,
+				"responses": map[string]any{"200": okResp("Active sessions", "#/components/schemas/SessionsResponse"), "401": errResp("Unauthorized")},
+			}},
+			"/api/audit": map[string]any{"get": map[string]any{
+				"summary":   "Filtered audit log",
+				"security":  adminSec,
+				"responses": map[string]any{"200": okResp("Audit events", "#/components/schemas/AuditResponse"), "401": errResp("Unauthorized")},
+			}},
+			"/metrics": map[string]any{"get": map[string]any{
+				"summary":   "Prometheus metrics",
+				"security":  adminSec,
+				"responses": map[string]any{"200": map[string]any{"description": "Prometheus text exposition"}, "401": errResp("Unauthorized")},
+			}},
 			"/api/me": map[string]any{
-				"get":    map[string]any{"summary": "Caller app config, live session stats, and firewall ranges (plus free ports if allowSelfPorts)", "security": []any{map[string]any{"AppID": []any{}, "AppSecret": []any{}}}},
-				"patch":  map[string]any{"summary": "Self-update name, domains (allowSelfDomains), or in-pool tcpPorts/udpPorts (allowSelfPorts, maxSelfPorts cap)", "security": []any{map[string]any{"AppID": []any{}, "AppSecret": []any{}}}},
-				"delete": map[string]any{"summary": "Unregister caller app, drop live session, and free domains/ports", "security": []any{map[string]any{"AppID": []any{}, "AppSecret": []any{}}}},
+				"get": map[string]any{
+					"summary":   "Caller app config, live session stats, and firewall ranges (plus free ports if allowSelfPorts)",
+					"security":  appSec,
+					"responses": map[string]any{"200": okResp("Caller info", "#/components/schemas/MeResponse"), "401": errResp("Unauthorized")},
+				},
+				"patch": map[string]any{
+					"summary":     "Self-update name, domains (allowSelfDomains), or in-pool tcpPorts/udpPorts (allowSelfPorts, maxSelfPorts cap)",
+					"security":    appSec,
+					"requestBody": map[string]any{"required": true, "content": map[string]any{"application/json": map[string]any{"schema": map[string]any{"$ref": "#/components/schemas/MePatchInput"}}}},
+					"responses":   map[string]any{"200": okResp("Updated app", "#/components/schemas/AppResponse"), "400": errResp("Invalid input or outside firewall pool"), "401": errResp("Unauthorized"), "403": errResp("Permission disabled"), "409": errResp("Conflict")},
+				},
+				"delete": map[string]any{
+					"summary":   "Unregister caller app, drop live session, and free domains/ports",
+					"security":  appSec,
+					"responses": map[string]any{"200": okResp("Deleted", "#/components/schemas/OKResponse"), "401": errResp("Unauthorized")},
+				},
 			},
-			"/api/me/config":  map[string]any{"get": map[string]any{"summary": "Caller tunnel-client.json template (secret redacted)", "security": []any{map[string]any{"AppID": []any{}, "AppSecret": []any{}}}}},
-			"/api/me/events":  map[string]any{"get": map[string]any{"summary": "Caller own recent audit and error events", "security": []any{map[string]any{"AppID": []any{}, "AppSecret": []any{}}}}},
-			"/api/me/domains": map[string]any{"patch": map[string]any{"summary": "Update caller domains (requires allowSelfDomains)", "security": []any{map[string]any{"AppID": []any{}, "AppSecret": []any{}}}}},
+			"/api/me/config": map[string]any{"get": map[string]any{
+				"summary":   "Caller tunnel-client.json template (secret redacted)",
+				"security":  appSec,
+				"responses": map[string]any{"200": map[string]any{"description": "Client config template"}, "401": errResp("Unauthorized")},
+			}},
+			"/api/me/events": map[string]any{"get": map[string]any{
+				"summary":   "Caller own recent audit and error events",
+				"security":  appSec,
+				"responses": map[string]any{"200": okResp("App events", "#/components/schemas/AuditResponse"), "401": errResp("Unauthorized")},
+			}},
+			"/api/me/domains": map[string]any{"patch": map[string]any{
+				"summary":     "Update caller domains (requires allowSelfDomains)",
+				"security":    appSec,
+				"requestBody": map[string]any{"required": true, "content": map[string]any{"application/json": map[string]any{"schema": map[string]any{"$ref": "#/components/schemas/DomainsInput"}}}},
+				"responses":   map[string]any{"200": okResp("Updated app", "#/components/schemas/AppResponse"), "400": errResp("Invalid domain"), "401": errResp("Unauthorized"), "403": errResp("Self-service domains disabled"), "409": errResp("Conflict")},
+			}},
 			"/api/apps": map[string]any{
-				"get":  map[string]any{"summary": "List registered apps", "security": []any{map[string]any{"AdminBearer": []any{}}}},
-				"post": map[string]any{"summary": "Register an app", "security": []any{map[string]any{"AdminBearer": []any{}}}, "requestBody": map[string]any{"required": true, "content": map[string]any{"application/json": map[string]any{"schema": map[string]any{"$ref": "#/components/schemas/AppInput"}}}}},
+				"get": map[string]any{
+					"summary":   "List registered apps",
+					"security":  adminSec,
+					"responses": map[string]any{"200": okResp("App list", "#/components/schemas/AppListResponse"), "401": errResp("Unauthorized")},
+				},
+				"post": map[string]any{
+					"summary":     "Register an app",
+					"security":    adminSec,
+					"requestBody": map[string]any{"required": true, "content": map[string]any{"application/json": map[string]any{"schema": map[string]any{"$ref": "#/components/schemas/AppInput"}}}},
+					"responses":   map[string]any{"201": okResp("Created app", "#/components/schemas/AppCreatedResponse"), "400": errResp("Invalid input"), "401": errResp("Unauthorized"), "409": errResp("Conflict")},
+				},
 			},
 			"/api/apps/{id}": map[string]any{
-				"get":    map[string]any{"summary": "Get app details", "security": []any{map[string]any{"AdminBearer": []any{}}}},
-				"patch":  map[string]any{"summary": "Update app registration", "security": []any{map[string]any{"AdminBearer": []any{}}}, "requestBody": map[string]any{"required": true, "content": map[string]any{"application/json": map[string]any{"schema": map[string]any{"$ref": "#/components/schemas/AppInput"}}}}},
-				"delete": map[string]any{"summary": "Delete app and drop live session", "security": []any{map[string]any{"AdminBearer": []any{}}}},
+				"get": map[string]any{
+					"summary":   "Get app details",
+					"security":  adminSec,
+					"responses": map[string]any{"200": okResp("App details", "#/components/schemas/AppResponse"), "401": errResp("Unauthorized"), "404": errResp("Not found")},
+				},
+				"patch": map[string]any{
+					"summary":     "Update app registration",
+					"security":    adminSec,
+					"requestBody": map[string]any{"required": true, "content": map[string]any{"application/json": map[string]any{"schema": map[string]any{"$ref": "#/components/schemas/AppInput"}}}},
+					"responses":   map[string]any{"200": okResp("Updated app", "#/components/schemas/AppResponse"), "400": errResp("Invalid input"), "401": errResp("Unauthorized"), "404": errResp("Not found"), "409": errResp("Conflict")},
+				},
+				"delete": map[string]any{
+					"summary":   "Delete app and drop live session",
+					"security":  adminSec,
+					"responses": map[string]any{"200": okResp("Deleted", "#/components/schemas/OKResponse"), "401": errResp("Unauthorized"), "404": errResp("Not found")},
+				},
 			},
-			"/api/apps/{id}/rotate-secret": map[string]any{"post": map[string]any{"summary": "Rotate app secret and disconnect old session", "security": []any{map[string]any{"AdminBearer": []any{}}}}},
-			"/api/apps/{id}/disconnect":    map[string]any{"post": map[string]any{"summary": "Disconnect live session without disabling app", "security": []any{map[string]any{"AdminBearer": []any{}}}}},
+			"/api/apps/{id}/rotate-secret": map[string]any{"post": map[string]any{
+				"summary":   "Rotate app secret and disconnect old session",
+				"security":  adminSec,
+				"responses": map[string]any{"200": okResp("Rotated secret", "#/components/schemas/AppCreatedResponse"), "401": errResp("Unauthorized"), "404": errResp("Not found")},
+			}},
+			"/api/apps/{id}/disconnect": map[string]any{"post": map[string]any{
+				"summary":   "Disconnect live session without disabling app",
+				"security":  adminSec,
+				"responses": map[string]any{"200": okResp("Disconnected", "#/components/schemas/OKResponse"), "401": errResp("Unauthorized"), "404": errResp("Not found")},
+			}},
 		},
 	}
 	writeJSON(w, http.StatusOK, spec)

@@ -87,6 +87,12 @@ func TestDocsInfoSelfServiceRotateAndAuditIsolation(t *testing.T) {
 		if strings.Contains(r.Body.String(), "a.example.com") || strings.Contains(r.Body.String(), "app-a") {
 			t.Fatalf("%s leaked tenant data", p)
 		}
+		if strings.Contains(r.Body.String(), "21000") || strings.Contains(r.Body.String(), "22000") {
+			t.Fatalf("%s contained out-of-pool hardcoded example ports", p)
+		}
+		if !strings.Contains(r.Body.String(), "15400-15405") {
+			t.Fatalf("%s missing dynamic in-pool TCP example range", p)
+		}
 	}
 
 	// /api/info requires admin and computes free/suggested ports + warnings.
