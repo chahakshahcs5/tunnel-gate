@@ -8,9 +8,15 @@ import (
 )
 
 func examplePortAndRange(pool []PortRange, fallbackStart int) (int, string) {
-	if len(pool) > 0 {
-		start := pool[0].Start
-		end := min(pool[0].End, start+5)
+	for _, r := range pool {
+		start := r.Start
+		if start < 1024 {
+			start = 1024
+		}
+		if start > r.End {
+			continue
+		}
+		end := min(r.End, start+5)
 		if end > start {
 			return start, fmt.Sprintf("%d-%d", start, end)
 		}

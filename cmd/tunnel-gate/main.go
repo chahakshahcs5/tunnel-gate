@@ -43,7 +43,7 @@ import (
 	"tunnel-gate/internal/transport"
 )
 
-const version = "0.5.1"
+const version = "0.5.2"
 
 // TLSRule authorizes an app to expose a hostname + ALPN protocol on shared port 443.
 type TLSRule struct {

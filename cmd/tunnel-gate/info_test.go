@@ -23,6 +23,25 @@ func TestSubtractRanges(t *testing.T) {
 	if p := firstPort(subtractRanges(pool, used)); p != 15402 {
 		t.Fatalf("firstPort = %d, want 15402", p)
 	}
+
+	// Ensure BindIP-scoped low ports are subtracted before wildcard high ports.
+	mixedPool := []PortRange{{Start: 53, End: 53}, {Start: 853, End: 853}, {Start: 10000, End: 10010}}
+	mixedUsed := []PortRange{{Start: 10002, End: 10003}, {Start: 53, End: 53, BindIP: "0.0.0.0"}, {Start: 53, End: 53, BindIP: "2001:db8::1"}}
+	mixedFree := subtractRanges(mixedPool, mixedUsed)
+	if got := strings.Join(formatPortRanges(mixedFree), ","); got != "853,10000-10001,10004-10010" {
+		t.Fatalf("mixedFree = %s, want 853,10000-10001,10004-10010", got)
+	}
+	if p := firstNonReservedPort(mixedFree); p != 10000 {
+		t.Fatalf("firstNonReservedPort = %d, want 10000", p)
+	}
+	if ex, exRange := examplePortAndRange(mixedPool, 20000); ex != 10000 || exRange != "10000-10005" {
+		t.Fatalf("examplePortAndRange = (%d, %q), want (10000, \"10000-10005\")", ex, exRange)
+	}
+	var srv Server
+	srv.fwTCP = mixedPool
+	if ws := srv.firewallWarnings([]PortRange{{Start: 53, End: 53, BindIP: "0.0.0.0"}, {Start: 53, End: 53, BindIP: "2001:db8::1"}}, nil); len(ws) != 0 {
+		t.Fatalf("expected no firewall warning for bound port 53 inside pool, got %v", ws)
+	}
 }
 
 func TestDocsInfoSelfServiceRotateAndAuditIsolation(t *testing.T) {

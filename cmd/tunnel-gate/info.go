@@ -160,8 +160,8 @@ func (s *Server) handleInfo(w http.ResponseWriter, _ *http.Request) {
 		"usedUdpPorts":     usedUDPDetail,
 		"freeTcpPorts":     formatPortRanges(freeTCP),
 		"freeUdpPorts":     formatPortRanges(freeUDP),
-		"suggestedTcpPort": firstPort(freeTCP),
-		"suggestedUdpPort": firstPort(freeUDP),
+		"suggestedTcpPort": firstNonReservedPort(freeTCP),
+		"suggestedUdpPort": firstNonReservedPort(freeUDP),
 		"domains":          domains,
 		"warnings":         warnings,
 	})
@@ -247,8 +247,8 @@ func (s *Server) handleMe(w http.ResponseWriter, _ *http.Request, app App) {
 		resp["maxSelfPorts"] = effectiveMaxSelfPorts(cur)
 		resp["freeTcpPorts"] = formatPortRanges(freeTCP)
 		resp["freeUdpPorts"] = formatPortRanges(freeUDP)
-		resp["suggestedTcpPort"] = firstPort(freeTCP)
-		resp["suggestedUdpPort"] = firstPort(freeUDP)
+		resp["suggestedTcpPort"] = firstNonReservedPort(freeTCP)
+		resp["suggestedUdpPort"] = firstNonReservedPort(freeUDP)
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -653,6 +653,17 @@ func subtractRanges(pool, used []PortRange) []PortRange {
 	}
 	p := mergeRanges(pool)
 	u := mergeRanges(used)
+	// Sort used ranges by Start so BindIP-scoped low ports (e.g. 0.0.0.0:53)
+	// are checked before wildcard high ports (e.g. 15400-15401).
+	sort.Slice(u, func(i, j int) bool {
+		if u[i].Start != u[j].Start {
+			return u[i].Start < u[j].Start
+		}
+		if u[i].End != u[j].End {
+			return u[i].End < u[j].End
+		}
+		return u[i].BindIP < u[j].BindIP
+	})
 	var out []PortRange
 	for _, pr := range p {
 		cur := pr.Start
@@ -667,7 +678,7 @@ func subtractRanges(pool, used []PortRange) []PortRange {
 				break
 			}
 			if ur.Start > cur {
-				out = append(out, PortRange{Start: cur, End: ur.Start - 1})
+				out = append(out, PortRange{Start: cur, End: ur.Start - 1, BindIP: pr.BindIP})
 			}
 			if ur.End >= pr.End {
 				cur = pr.End + 1
@@ -676,7 +687,7 @@ func subtractRanges(pool, used []PortRange) []PortRange {
 			cur = ur.End + 1
 		}
 		if cur <= pr.End {
-			out = append(out, PortRange{Start: cur, End: pr.End})
+			out = append(out, PortRange{Start: cur, End: pr.End, BindIP: pr.BindIP})
 		}
 	}
 	return out
@@ -687,6 +698,17 @@ func firstPort(rs []PortRange) int {
 		return 0
 	}
 	return rs[0].Start
+}
+
+func firstNonReservedPort(rs []PortRange) int {
+	for _, r := range rs {
+		for p := r.Start; p <= r.End; p++ {
+			if !isReservedPublicPort(p) {
+				return p
+			}
+		}
+	}
+	return 0
 }
 
 func (s *Server) firewallWarnings(tcpPorts, udpPorts []PortRange) []string {
