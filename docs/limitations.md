@@ -55,7 +55,7 @@ Honest overview of technical, cloud-provider, and protocol limitations — along
 
 ## 5. Auth, Security & Operations
 
-- **No built-in OAuth/SSO yet:** v0.5.3 uses local SQLite accounts (`bcrypt` cost 10), invite codes, and `tg_pat_...` personal tokens. (Optional GitHub OAuth can be added later.)
+- **No built-in OAuth/SSO yet:** v0.5.4 uses local SQLite accounts (`bcrypt` cost 10), invite codes, and `tg_pat_...` personal tokens. (Optional GitHub OAuth can be added later.)
 - **Break-glass `admin_token`:** Kept on disk at `/etc/tunnel-gate/admin_token` (`0640`) for automated recovery/CLI; rotate it periodically and never embed it in client apps.
 - **SQLite single-writer:** `SetMaxOpenConns(1)` minimizes RAM and avoids `SQLITE_BUSY` on a 1 GB VM — ideal for hundreds of users/apps, not multi-node active-active clustering.
 - **Backups:** Back up `/var/lib/tunnel-gate/tunnel-gate.db` (and `/etc/tunnel-gate/admin_token` + `/etc/caddy/Caddyfile`) periodically; `sqlite3 tunnel-gate.db ".backup ..."` produces a consistent snapshot while running.

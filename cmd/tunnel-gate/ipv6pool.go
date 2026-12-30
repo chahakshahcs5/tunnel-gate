@@ -245,6 +245,77 @@ func (s *Server) hostIPv6List() []string {
 	return listHostGlobalIPv6s()
 }
 
+// detectDynamicHostIPv6s returns global unicast IPv6 addresses marked as DHCPv6
+// dynamic by the Linux kernel (never safe to remove as secondary addresses).
+func detectDynamicHostIPv6s() map[string]bool {
+	out := map[string]bool{}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	raw, err := exec.CommandContext(ctx, "ip", "-6", "-j", "addr", "show", "scope", "global").Output()
+	if err != nil {
+		return out
+	}
+	var ifaces []struct {
+		AddrInfo []struct {
+			Family  string `json:"family"`
+			Local   string `json:"local"`
+			Dynamic bool   `json:"dynamic"`
+		} `json:"addr_info"`
+	}
+	if err := json.Unmarshal(raw, &ifaces); err != nil {
+		return out
+	}
+	for _, iface := range ifaces {
+		for _, a := range iface.AddrInfo {
+			if a.Family != "inet6" || !a.Dynamic {
+				continue
+			}
+			addr, perr := netip.ParseAddr(a.Local)
+			if perr != nil {
+				continue
+			}
+			addr = addr.Unmap()
+			if addr.Is6() && addr.IsGlobalUnicast() && !addr.IsPrivate() && !addr.IsLinkLocalUnicast() && !addr.IsLoopback() {
+				out[addr.String()] = true
+			}
+		}
+	}
+	return out
+}
+
+func (s *Server) primaryIPv6Set() map[string]bool {
+	out := map[string]bool{}
+	if s.primaryIPv6Fn != nil {
+		for k, v := range s.primaryIPv6Fn() {
+			if v {
+				out[k] = true
+			}
+		}
+	} else {
+		for k, v := range detectDynamicHostIPv6s() {
+			if v {
+				out[k] = true
+			}
+		}
+	}
+	for _, ip := range s.ipv6PrimaryIPs {
+		out[ip] = true
+	}
+	return out
+}
+
+func (s *Server) primaryIPv6List(attached []string) []string {
+	pset := s.primaryIPv6Set()
+	var out []string
+	for _, ip := range attached {
+		if pset[ip] {
+			out = append(out, ip)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
 // handleMeAllocateBindIP returns a free global IPv6 on the gateway for binding
 // a shared port (e.g. :53, :22, :5432), provisioning a new secondary IPv6 via
 // -ipv6-provision-cmd when all existing addresses are already occupied.
@@ -292,11 +363,13 @@ func (s *Server) handleMeAllocateBindIP(w http.ResponseWriter, r *http.Request, 
 
 func (s *Server) handleAdminListIPv6(w http.ResponseWriter, _ *http.Request, _ caller) {
 	addrs := s.hostIPv6List()
+	primary := s.primaryIPv6List(addrs)
 	s.mu.RLock()
 	bindings := s.collectBindingsLocked()
 	s.mu.RUnlock()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"addresses":          addrs,
+		"primaryAddresses":   primary,
 		"provisionerEnabled": s.ipv6ProvisionCmd != "",
 		"releaseEnabled":     s.ipv6ReleaseCmd != "" || s.ipv6ReleaseFn != nil,
 		"bindings":           bindings,
@@ -371,6 +444,10 @@ func (s *Server) handleAdminReleaseIPv6(w http.ResponseWriter, r *http.Request, 
 	}
 	if !attached {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": fmt.Sprintf("IPv6 %s is not attached to host", ipStr)})
+		return
+	}
+	if s.primaryIPv6Set()[ipStr] {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": fmt.Sprintf("cannot release primary host IPv6 address (%s)", ipStr)})
 		return
 	}
 	if len(curAddrs) <= 1 {

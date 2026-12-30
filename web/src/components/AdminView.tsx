@@ -350,7 +350,7 @@ export function AdminView({ currentUserId }: { currentUserId?: string }) {
                 <div className="text-slate-700 font-medium">
                   Host IPv6 Pool <span className="font-mono text-slate-500">({ipv6Pool.addresses.length})</span>
                   <span className="ml-2 text-[11px] font-normal text-slate-500">
-                    Used automatically when multiple services share the same port (e.g. :53)
+                    Used automatically when multiple services share the same port
                   </span>
                 </div>
                 {ipv6Pool.provisionerEnabled && (
@@ -375,6 +375,7 @@ export function AdminView({ currentUserId }: { currentUserId?: string }) {
                 {ipv6Pool.addresses.length === 0 ? (
                   <span className="text-slate-400">No global IPv6 addresses detected on host.</span>
                 ) : ipv6Pool.addresses.map(ip => {
+                  const isPrimary = (ipv6Pool.primaryAddresses || []).includes(ip)
                   const bound = (ipv6Pool.bindings || []).filter(b => b.bindIP === ip)
                   const boundLabel = bound.length > 0
                     ? Array.from(new Set(bound.map(b => `${b.appName}:${b.port}`))).join(', ')
@@ -385,11 +386,19 @@ export function AdminView({ currentUserId }: { currentUserId?: string }) {
                       className="inline-flex items-center gap-1.5 font-mono text-[11px] px-2 py-0.5 rounded-md bg-slate-50 border border-slate-200 text-slate-800"
                     >
                       <span>{ip}</span>
+                      {isPrimary && (
+                        <span
+                          title="Primary DHCPv6 host address (protected from removal)"
+                          className="font-sans text-[10px] px-1.5 py-0 rounded bg-sky-50 text-sky-700 border border-sky-200"
+                        >
+                          primary
+                        </span>
+                      )}
                       {boundLabel ? (
                         <span className="font-sans text-[10px] px-1.5 py-0 rounded bg-emerald-50 text-emerald-700 border border-emerald-200">
                           {boundLabel}
                         </span>
-                      ) : ipv6Pool.releaseEnabled && ipv6Pool.addresses.length > 1 ? (
+                      ) : !isPrimary && ipv6Pool.releaseEnabled && ipv6Pool.addresses.length > 1 ? (
                         <button
                           type="button"
                           disabled={ipv6Busy || confirmBusy}

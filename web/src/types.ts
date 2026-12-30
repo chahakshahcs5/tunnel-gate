@@ -141,6 +141,7 @@ export interface GatewaySettings {
 
 export interface IPv6PoolInfo {
   addresses: string[]
+  primaryAddresses?: string[]
   provisionerEnabled: boolean
   releaseEnabled?: boolean
   bindings?: { appId: string; appName: string; proto: string; port: number; bindIP: string }[]

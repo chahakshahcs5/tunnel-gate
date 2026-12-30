@@ -43,7 +43,7 @@ import (
 	"tunnel-gate/internal/transport"
 )
 
-const version = "0.5.3"
+const version = "0.5.4"
 
 // TLSRule authorizes an app to expose a hostname + ALPN protocol on shared port 443.
 type TLSRule struct {
@@ -174,8 +174,10 @@ type Server struct {
 	releaseRepo        string
 	ipv6ProvisionCmd   string
 	ipv6ReleaseCmd     string
+	ipv6PrimaryIPs     []string
 	ipv6ReleaseFn      func(context.Context, string) error
 	hostIPv6Fn         func() []string
+	primaryIPv6Fn      func() map[string]bool
 	ipv6Mu             sync.Mutex
 	caddyHTTPSAddr     string
 	caddyProxyProtocol bool
@@ -216,6 +218,7 @@ func main() {
 	releaseRepo := flag.String("release-repo", defaultReleaseRepo, "GitHub owner/repo used by /install.sh and /install.ps1")
 	ipv6ProvisionCmd := flag.String("ipv6-provision-cmd", "", "optional helper script executed to attach a new secondary IPv6 address when all host IPv6s are busy on a requested port")
 	ipv6ReleaseCmd := flag.String("ipv6-release-cmd", "", "optional helper script executed to detach an unused secondary IPv6 address (receives the IPv6 address as $1)")
+	ipv6Primary := flag.String("ipv6-primary", "", "optional comma-separated primary IPv6 address(es) protected from release (in addition to auto-detected DHCPv6 dynamic addresses)")
 	fwTCPSpec := flag.String("firewall-tcp-ports", "", "comma-separated pre-opened public TCP port ranges (e.g. 10000-32767)")
 	fwUDPSpec := flag.String("firewall-udp-ports", "", "comma-separated pre-opened public UDP port ranges (e.g. 10000-32767)")
 	tlsMuxAddr := flag.String("tls-mux-addr", "", "optional TLS SNI+ALPN multiplexer listen address (e.g. :443 or :9443); unmatched traffic splices to -caddy-https-addr")
@@ -250,6 +253,11 @@ func main() {
 	s.releaseRepo = strings.TrimSpace(*releaseRepo)
 	s.ipv6ProvisionCmd = strings.TrimSpace(*ipv6ProvisionCmd)
 	s.ipv6ReleaseCmd = strings.TrimSpace(*ipv6ReleaseCmd)
+	for _, part := range strings.Split(*ipv6Primary, ",") {
+		if canon, perr := normalizeBindIP(part); perr == nil && canon != "" {
+			s.ipv6PrimaryIPs = append(s.ipv6PrimaryIPs, canon)
+		}
+	}
 	s.anonDefaultEnabled = *allowAnonShare
 	s.caddyHTTPSAddr = strings.TrimSpace(*caddyHTTPSAddr)
 	s.caddyProxyProtocol = *caddyProxyProto
