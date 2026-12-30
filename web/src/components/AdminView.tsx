@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react'
 import { ArrowDown, ArrowUp, Check, Copy, Download, Plus, RefreshCw, Search, Shield, Trash2, X } from 'lucide-react'
 import { api, formatTime } from '../api'
+import { ConfirmModal } from './ConfirmModal'
 import type { AuditEvent, GatewayInfo, GatewaySettings, InviteRecord, TunnelApp, User } from '../types'
 
 interface AuditResponse {
@@ -32,6 +33,12 @@ export function AdminView({ currentUserId }: { currentUserId?: string }) {
   const [newInviteCode, setNewInviteCode] = useState('')
   const [copied, setCopied] = useState(false)
   const [error, setError] = useState('')
+  const [pendingConfirm, setPendingConfirm] = useState<
+    | null
+    | { kind: 'suspendAdmin'; user: User }
+    | { kind: 'deleteInvite'; invite: InviteRecord }
+  >(null)
+  const [confirmBusy, setConfirmBusy] = useState(false)
 
   const loadAudit = useCallback(async () => {
     const params = new URLSearchParams()
@@ -230,7 +237,10 @@ export function AdminView({ currentUserId }: { currentUserId?: string }) {
                   <button
                     type="button"
                     onClick={() => {
-                      if (!u.disabled && u.role === 'admin' && !confirm(`Suspend admin "${u.username}"?`)) return
+                      if (!u.disabled && u.role === 'admin') {
+                        setPendingConfirm({ kind: 'suspendAdmin', user: u })
+                        return
+                      }
                       void api(`/api/admin/users/${u.id}`, {
                         method: 'PATCH',
                         body: JSON.stringify({ disabled: !u.disabled }),
@@ -296,8 +306,9 @@ export function AdminView({ currentUserId }: { currentUserId?: string }) {
                 </div>
                 <button
                   type="button"
-                  onClick={() => void api(`/api/admin/invites/${inv.id}`, { method: 'DELETE' }).then(loadAll)}
+                  onClick={() => setPendingConfirm({ kind: 'deleteInvite', invite: inv })}
                   className="text-slate-400 hover:text-red-600 cursor-pointer"
+                  aria-label="Delete invite"
                 >
                   <Trash2 className="w-3.5 h-3.5" />
                 </button>
@@ -466,6 +477,45 @@ export function AdminView({ currentUserId }: { currentUserId?: string }) {
           </div>
         </div>
       </div>
+
+      {pendingConfirm?.kind === 'suspendAdmin' && (
+        <ConfirmModal
+          title={`Suspend admin "${pendingConfirm.user.username}"?`}
+          description="Their active sessions and personal API tokens will immediately stop working until re-enabled."
+          confirmLabel="Suspend admin"
+          tone="warning"
+          busy={confirmBusy}
+          onCancel={() => setPendingConfirm(null)}
+          onConfirm={() => {
+            setConfirmBusy(true)
+            void api(`/api/admin/users/${pendingConfirm.user.id}`, {
+              method: 'PATCH',
+              body: JSON.stringify({ disabled: true }),
+            })
+              .then(() => { setPendingConfirm(null); return loadAll() })
+              .catch(err => { setError(err instanceof Error ? err.message : 'Update failed'); setPendingConfirm(null) })
+              .finally(() => setConfirmBusy(false))
+          }}
+        />
+      )}
+
+      {pendingConfirm?.kind === 'deleteInvite' && (
+        <ConfirmModal
+          title={`Revoke invite "${pendingConfirm.invite.label || pendingConfirm.invite.id}"?`}
+          description="Anyone using this invite code will no longer be able to create an account."
+          confirmLabel="Revoke invite"
+          tone="danger"
+          busy={confirmBusy}
+          onCancel={() => setPendingConfirm(null)}
+          onConfirm={() => {
+            setConfirmBusy(true)
+            void api(`/api/admin/invites/${pendingConfirm.invite.id}`, { method: 'DELETE' })
+              .then(() => { setPendingConfirm(null); return loadAll() })
+              .catch(err => { setError(err instanceof Error ? err.message : 'Delete failed'); setPendingConfirm(null) })
+              .finally(() => setConfirmBusy(false))
+          }}
+        />
+      )}
     </div>
   )
 }

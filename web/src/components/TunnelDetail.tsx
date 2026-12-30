@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { ArrowLeft, Check, Copy, ExternalLink, Plus, RefreshCw, RotateCcw, Trash2, Unplug, AlertTriangle } from 'lucide-react'
 import { api, expandPorts, formatBytes, formatTime, formatUptime } from '../api'
+import { ConfirmModal } from './ConfirmModal'
 import type { AuditEvent, SessionInfo, TunnelApp } from '../types'
 
 interface Props {
@@ -26,6 +27,7 @@ export function TunnelDetail({ app, session, isAdmin, onBack, onChanged }: Props
   const [notice, setNotice] = useState('')
   const [rotatedConfig, setRotatedConfig] = useState<Record<string, unknown> | null>(null)
   const [copied, setCopied] = useState(false)
+  const [confirmKind, setConfirmKind] = useState<null | 'rotate' | 'delete'>(null)
 
   useEffect(() => {
     setDomainsText((app.domains || []).join('\n'))
@@ -99,12 +101,7 @@ export function TunnelDetail({ app, session, isAdmin, onBack, onChanged }: Props
           <button
             type="button"
             disabled={!!busy}
-            onClick={() => runAction('rotate', async () => {
-              if (!confirm('Rotate secret? Existing tunnel-client sessions will disconnect until updated.')) return
-              const res = await api<{ clientConfig: Record<string, unknown> }>(`/api/apps/${app.id}/rotate-secret`, { method: 'POST' })
-              setRotatedConfig(res.clientConfig)
-              setNotice('Secret rotated. Save the new tunnel-client.json below.')
-            })}
+            onClick={() => setConfirmKind('rotate')}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer"
           >
             <RotateCcw className="w-3.5 h-3.5" />
@@ -127,11 +124,7 @@ export function TunnelDetail({ app, session, isAdmin, onBack, onChanged }: Props
           <button
             type="button"
             disabled={!!busy}
-            onClick={() => runAction('delete', async () => {
-              if (!confirm(`Delete tunnel "${app.name}" and release all domains/ports?`)) return
-              await api(`/api/apps/${app.id}`, { method: 'DELETE' })
-              onBack()
-            })}
+            onClick={() => setConfirmKind('delete')}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-red-200 bg-red-50 text-red-700 hover:bg-red-100 cursor-pointer"
           >
             <Trash2 className="w-3.5 h-3.5" />
@@ -578,6 +571,43 @@ export function TunnelDetail({ app, session, isAdmin, onBack, onChanged }: Props
           </div>
         )}
       </div>
+
+      {confirmKind === 'rotate' && (
+        <ConfirmModal
+          title={`Rotate secret for "${app.name}"?`}
+          description="Existing tunnel-client sessions will disconnect immediately until updated with the new tunnel-client.json."
+          confirmLabel="Rotate secret"
+          tone="warning"
+          busy={busy === 'rotate'}
+          onCancel={() => setConfirmKind(null)}
+          onConfirm={() => {
+            void runAction('rotate', async () => {
+              const res = await api<{ clientConfig: Record<string, unknown> }>(`/api/apps/${app.id}/rotate-secret`, { method: 'POST' })
+              setRotatedConfig(res.clientConfig)
+              setNotice('Secret rotated. Save the new tunnel-client.json below.')
+              setConfirmKind(null)
+            })
+          }}
+        />
+      )}
+
+      {confirmKind === 'delete' && (
+        <ConfirmModal
+          title={`Delete tunnel "${app.name}"?`}
+          description="This drops any active session and permanently releases all assigned domains, TLS routes, and TCP/UDP ports."
+          confirmLabel="Delete tunnel"
+          tone="danger"
+          busy={busy === 'delete'}
+          onCancel={() => setConfirmKind(null)}
+          onConfirm={() => {
+            void runAction('delete', async () => {
+              await api(`/api/apps/${app.id}`, { method: 'DELETE' })
+              setConfirmKind(null)
+              onBack()
+            })
+          }}
+        />
+      )}
     </div>
   )
 }

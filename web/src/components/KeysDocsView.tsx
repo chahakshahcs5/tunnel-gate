@@ -1,6 +1,7 @@
 import { useEffect, useState, type FormEvent } from 'react'
 import { Check, Copy, ExternalLink, KeyRound, Plus, Trash2 } from 'lucide-react'
 import { api, formatTime } from '../api'
+import { ConfirmModal } from './ConfirmModal'
 import type { APITokenRecord } from '../types'
 
 export function KeysDocsView({ panelHost }: { panelHost: string }) {
@@ -9,6 +10,8 @@ export function KeysDocsView({ panelHost }: { panelHost: string }) {
   const [createdToken, setCreatedToken] = useState('')
   const [error, setError] = useState('')
   const [copied, setCopied] = useState(false)
+  const [revokeTarget, setRevokeTarget] = useState<APITokenRecord | null>(null)
+  const [revokeBusy, setRevokeBusy] = useState(false)
 
   async function load() {
     try {
@@ -105,7 +108,7 @@ export function KeysDocsView({ panelHost }: { panelHost: string }) {
                 <div className="font-medium text-slate-900">{t.name}</div>
                 <div className="font-mono text-slate-500">{t.prefix} · created {formatTime(t.createdAt)} · last used {formatTime(t.lastUsedAt)}</div>
               </div>
-              <button type="button" onClick={() => void revoke(t.id)} className="text-slate-400 hover:text-red-600 cursor-pointer p-1">
+              <button type="button" onClick={() => setRevokeTarget(t)} className="text-slate-400 hover:text-red-600 cursor-pointer p-1" aria-label="Revoke token">
                 <Trash2 className="w-4 h-4" />
               </button>
             </div>
@@ -141,6 +144,22 @@ curl -sS -X POST ${base}/api/me/ports \\
 # Wrap SSH or Postgres <17 over port 443 (zero random port)
 ssh -o ProxyCommand="tunnel-client connect --host ssh-app.example.com --alpn tg-tcp" user@ssh-app.example.com`}</pre>
       </div>
+
+      {revokeTarget && (
+        <ConfirmModal
+          title={`Revoke token "${revokeTarget.name}"?`}
+          description={`Any scripts or CLI commands using ${revokeTarget.prefix} will immediately lose access.`}
+          confirmLabel="Revoke token"
+          tone="danger"
+          busy={revokeBusy}
+          onCancel={() => setRevokeTarget(null)}
+          onConfirm={() => {
+            setRevokeBusy(true)
+            void revoke(revokeTarget.id)
+              .finally(() => { setRevokeBusy(false); setRevokeTarget(null) })
+          }}
+        />
+      )}
     </div>
   )
 }
