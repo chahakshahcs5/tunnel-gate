@@ -138,6 +138,8 @@ flowchart LR
 - GET /healthz         -> {ok, apps, online}
 - GET /llms.txt        -> this guide (alias: GET /docs)
 - GET /openapi.json    -> OpenAPI 3.1 schema
+- GET /install.sh      -> POSIX installer (downloads tunnel-client and saves this gateway URL)
+- GET /install.ps1     -> Windows PowerShell installer (downloads tunnel-client.exe and saves this gateway URL)
 - POST /api/public/share -> create 1 anonymous ephemeral HTTPS tunnel (when enabled by admin; HTTP/HTTPS only, 1 active/IP, rate-limited, max lifetime)
 
 ### Client self-service (X-Tunnel-App + Bearer <app-secret>)

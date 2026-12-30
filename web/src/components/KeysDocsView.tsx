@@ -136,8 +136,14 @@ export function KeysDocsView({ panelHost, defaultDomain, version }: { panelHost:
             </a>
           </div>
         </div>
-        <pre className="rounded-xl bg-slate-900 border border-slate-800 p-4 text-xs font-mono text-slate-100 overflow-x-auto">{`# 0. Anonymous quick HTTPS tunnel (when enabled by admin; 1/IP, auto-deletes on Ctrl+C)
-tunnel-client --3000 --server ${base}
+        <pre className="rounded-xl bg-slate-900 border border-slate-800 p-4 text-xs font-mono text-slate-100 overflow-x-auto">{`# Install tunnel-client pre-configured for this gateway (no --server needed!)
+# Linux / macOS / Termux:
+curl -fsSL ${base}/install.sh | sh
+# Windows (PowerShell):
+irm ${base}/install.ps1 | iex
+
+# 0. Anonymous quick HTTPS tunnel (when enabled by admin; 1/IP, auto-deletes on Ctrl+C)
+tunnel-client --3000
 
 # 1. Recommended: zero-port HTTPS/TLS tunnel (add A + AAAA for custom domains)
 curl -sS -X POST ${base}/api/apps \\

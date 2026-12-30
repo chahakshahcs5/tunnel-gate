@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -38,13 +39,31 @@ func isShorthandShareArg(arg string) bool {
 // `tunnel-client 3000` / `tunnel-client --3000`):
 //   - With --token (or TUNNELGATE_TOKEN): authenticated ephemeral tunnel via POST /api/apps.
 //   - Without --token: anonymous quick HTTPS tunnel via POST /api/public/share (if enabled on the gateway).
+func readSavedServerURL() string {
+	dir, err := os.UserConfigDir()
+	if err != nil || dir == "" {
+		return ""
+	}
+	b, err := os.ReadFile(filepath.Join(dir, "tunnel-gate", "server"))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
+}
+
+func resolveDefaultServerURL() string {
+	if s := strings.TrimSpace(os.Getenv("TUNNELGATE_SERVER")); s != "" {
+		return s
+	}
+	if s := readSavedServerURL(); s != "" {
+		return s
+	}
+	return strings.TrimSpace(defaultServerURL)
+}
+
 func runShareCommand(args []string) error {
 	fs := flag.NewFlagSet("share", flag.ContinueOnError)
-	srvDefault := os.Getenv("TUNNELGATE_SERVER")
-	if strings.TrimSpace(srvDefault) == "" {
-		srvDefault = defaultServerURL
-	}
-	server := fs.String("server", srvDefault, "TunnelGate base URL (e.g. https://tunnelgate.example.com)")
+	server := fs.String("server", resolveDefaultServerURL(), "TunnelGate base URL (e.g. https://tunnelgate.example.com)")
 	token := fs.String("token", os.Getenv("TUNNELGATE_TOKEN"), "Optional personal API token (tg_pat_...); omit for anonymous quick HTTPS tunnel")
 	name := fs.String("name", "", "optional custom subdomain label (authenticated mode only)")
 	ipAllow := fs.String("ip-allow", "", "optional comma-separated IP/CIDR allowlist")

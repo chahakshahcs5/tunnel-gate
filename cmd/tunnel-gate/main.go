@@ -124,6 +124,7 @@ type Server struct {
 	adminToken    string
 	reservedHost       string
 	defaultDomain      string
+	releaseRepo        string
 	caddyHTTPSAddr     string
 	caddyProxyProtocol bool
 	certs              *certStore
@@ -160,6 +161,7 @@ func main() {
 	adminTokenFile := flag.String("admin-token-file", "/etc/tunnel-gate/admin_token", "admin bearer token file")
 	reservedHost := flag.String("panel-host", "tunnel.example.com", "host served directly by tunnel-gate")
 	defaultDomain := flag.String("default-domain", "", "default wildcard domain for auto-assigned app subdomains (e.g. trytunnelgate.example.com)")
+	releaseRepo := flag.String("release-repo", defaultReleaseRepo, "GitHub owner/repo used by /install.sh and /install.ps1")
 	fwTCPSpec := flag.String("firewall-tcp-ports", "", "comma-separated pre-opened public TCP port ranges (e.g. 10000-32767)")
 	fwUDPSpec := flag.String("firewall-udp-ports", "", "comma-separated pre-opened public UDP port ranges (e.g. 10000-32767)")
 	tlsMuxAddr := flag.String("tls-mux-addr", "", "optional TLS SNI+ALPN multiplexer listen address (e.g. :443 or :9443); unmatched traffic splices to -caddy-https-addr")
@@ -191,6 +193,7 @@ func main() {
 	}
 	s := newServer(*addr, *httpAddr, *dataPath, adminTok, *reservedHost, log)
 	s.defaultDomain = normalizeHost(*defaultDomain)
+	s.releaseRepo = strings.TrimSpace(*releaseRepo)
 	s.anonDefaultEnabled = *allowAnonShare
 	s.caddyHTTPSAddr = strings.TrimSpace(*caddyHTTPSAddr)
 	s.caddyProxyProtocol = *caddyProxyProto
@@ -410,6 +413,8 @@ func (s *Server) controlRoutes() http.Handler {
 	mux.HandleFunc("GET /llms.txt", s.handleLLMsTxt)
 	mux.HandleFunc("GET /docs", s.handleLLMsTxt)
 	mux.HandleFunc("GET /openapi.json", s.handleOpenAPI)
+	mux.HandleFunc("GET /install.sh", s.handleInstallSh)
+	mux.HandleFunc("GET /install.ps1", s.handleInstallPS1)
 	mux.HandleFunc("POST /api/public/share", s.handlePublicShare)
 
 	mux.HandleFunc("GET /api/auth/me", s.handleAuthMe)
