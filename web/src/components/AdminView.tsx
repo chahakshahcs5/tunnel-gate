@@ -28,6 +28,16 @@ export function AdminView({ currentUserId }: { currentUserId?: string }) {
   const [inviteLimit, setInviteLimit] = useState(10)
   const [invitePage, setInvitePage] = useState(0)
   const [settings, setSettings] = useState<GatewaySettings | null>(null)
+  const [settingsDraft, setSettingsDraft] = useState({
+    defaultMaxApps: '3',
+    defaultUnlimitedApps: false,
+    defaultMaxPorts: '3',
+    defaultMaxCustomDomains: '1',
+    anonMaxGlobal: '20',
+    anonMaxTtlMinutes: '120',
+  })
+  const [settingsBusy, setSettingsBusy] = useState(false)
+  const [settingsNotice, setSettingsNotice] = useState('')
 
   const [events, setEvents] = useState<AuditEvent[]>([])
   const [auditTotal, setAuditTotal] = useState(0)
@@ -97,6 +107,14 @@ export function AdminView({ currentUserId }: { currentUserId?: string }) {
       setUsers(u.users || [])
       setApps((ap.apps || []).sort((a, b) => a.name.localeCompare(b.name)))
       setSettings(st.settings)
+      setSettingsDraft({
+        defaultMaxApps: st.settings.defaultMaxApps < 0 ? '' : String(st.settings.defaultMaxApps),
+        defaultUnlimitedApps: st.settings.defaultMaxApps < 0,
+        defaultMaxPorts: String(st.settings.defaultMaxPorts),
+        defaultMaxCustomDomains: String(st.settings.defaultMaxCustomDomains),
+        anonMaxGlobal: String(st.settings.anonMaxGlobal ?? 20),
+        anonMaxTtlMinutes: String(st.settings.anonMaxTtlMinutes ?? 120),
+      })
       await Promise.all([loadInvites(), loadAudit()])
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load admin data')
@@ -208,16 +226,72 @@ export function AdminView({ currentUserId }: { currentUserId?: string }) {
     }
   }
 
-  async function saveSettings(patch: Partial<GatewaySettings>) {
+  async function saveSettings(patch: Partial<GatewaySettings>, notice?: string) {
+    setError('')
+    setSettingsNotice('')
+    setSettingsBusy(true)
     try {
       const r = await api<{ settings: GatewaySettings }>('/api/admin/settings', {
         method: 'PATCH',
         body: JSON.stringify(patch),
       })
       setSettings(r.settings)
+      setSettingsDraft({
+        defaultMaxApps: r.settings.defaultMaxApps < 0 ? '' : String(r.settings.defaultMaxApps),
+        defaultUnlimitedApps: r.settings.defaultMaxApps < 0,
+        defaultMaxPorts: String(r.settings.defaultMaxPorts),
+        defaultMaxCustomDomains: String(r.settings.defaultMaxCustomDomains),
+        anonMaxGlobal: String(r.settings.anonMaxGlobal ?? 20),
+        anonMaxTtlMinutes: String(r.settings.anonMaxTtlMinutes ?? 120),
+      })
+      if (notice) {
+        setSettingsNotice(notice)
+        setTimeout(() => setSettingsNotice(''), 2500)
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Settings update failed')
+    } finally {
+      setSettingsBusy(false)
     }
+  }
+
+  async function submitSettingsForm(e: FormEvent) {
+    e.preventDefault()
+    const maxApps = settingsDraft.defaultUnlimitedApps ? -1 : Number(settingsDraft.defaultMaxApps)
+    const maxPorts = Number(settingsDraft.defaultMaxPorts)
+    const maxCust = Number(settingsDraft.defaultMaxCustomDomains)
+    const anonGlobal = Number(settingsDraft.anonMaxGlobal)
+    const anonTTL = Number(settingsDraft.anonMaxTtlMinutes)
+    if (!settingsDraft.defaultUnlimitedApps && (!Number.isFinite(maxApps) || maxApps < 0 || maxApps > 1000)) {
+      setError('Default tunnels must be between 0 and 1000 (or check Unlimited)')
+      return
+    }
+    if (!Number.isFinite(maxPorts) || maxPorts < 0 || maxPorts > 10000) {
+      setError('Default TCP/UDP ports must be between 0 and 10000')
+      return
+    }
+    if (!Number.isFinite(maxCust) || maxCust < 0 || maxCust > 1000) {
+      setError('Default custom domains must be between 0 and 1000')
+      return
+    }
+    if (!Number.isFinite(anonGlobal) || anonGlobal < 1 || anonGlobal > 200) {
+      setError('Anonymous max concurrent tunnels must be between 1 and 200')
+      return
+    }
+    if (!Number.isFinite(anonTTL) || anonTTL < 5 || anonTTL > 1440) {
+      setError('Anonymous max TTL must be between 5 and 1440 minutes')
+      return
+    }
+    await saveSettings(
+      {
+        defaultMaxApps: Math.floor(maxApps),
+        defaultMaxPorts: Math.floor(maxPorts),
+        defaultMaxCustomDomains: Math.floor(maxCust),
+        anonMaxGlobal: Math.floor(anonGlobal),
+        anonMaxTtlMinutes: Math.floor(anonTTL),
+      },
+      'Settings saved.',
+    )
   }
 
   const hasFilters = !!(auditQuery || auditAction || auditApp || auditActor || auditSort !== 'newest')
@@ -269,14 +343,37 @@ export function AdminView({ currentUserId }: { currentUserId?: string }) {
       )}
 
       {settings && (
-        <div className="rounded-2xl bg-white border border-slate-200 p-5 space-y-3 shadow-xs">
-          <h3 className="text-sm font-semibold text-slate-900">Signup &amp; Default Quotas</h3>
-          <div className="flex flex-wrap items-center gap-5 text-xs text-slate-700">
+        <form onSubmit={submitSettingsForm} className="rounded-2xl bg-white border border-slate-200 p-5 space-y-4 shadow-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="text-sm font-semibold text-slate-900">Signup &amp; Default Quotas</h3>
+              <p className="text-[11px] text-slate-500 mt-0.5">
+                Applied to new accounts (unless overridden by an invite code) and anonymous quick tunnels
+              </p>
+            </div>
+            <div className="flex items-center gap-2">
+              {settingsNotice && (
+                <span className="text-xs text-emerald-700 font-medium inline-flex items-center gap-1">
+                  <Check className="w-3.5 h-3.5" /> {settingsNotice}
+                </span>
+              )}
+              <button
+                type="submit"
+                disabled={settingsBusy}
+                className="px-3.5 py-1.5 text-xs font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white cursor-pointer"
+              >
+                {settingsBusy ? 'Saving...' : 'Save settings'}
+              </button>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-x-6 gap-y-2 text-xs text-slate-700">
             <label className="inline-flex items-center gap-2 cursor-pointer">
               <input
                 type="checkbox"
                 checked={settings.allowSignup}
-                onChange={e => void saveSettings({ allowSignup: e.target.checked })}
+                disabled={settingsBusy}
+                onChange={e => void saveSettings({ allowSignup: e.target.checked }, 'Signup mode updated.')}
               />
               Allow open signup (no invite required)
             </label>
@@ -284,18 +381,90 @@ export function AdminView({ currentUserId }: { currentUserId?: string }) {
               <input
                 type="checkbox"
                 checked={!!settings.allowAnonShare}
-                onChange={e => void saveSettings({ allowAnonShare: e.target.checked })}
+                disabled={settingsBusy}
+                onChange={e => void saveSettings({ allowAnonShare: e.target.checked }, 'Anonymous quick tunnels updated.')}
               />
               Allow anonymous quick HTTPS tunnels
-              <span className="font-mono text-[11px] text-slate-500">
-                (1/IP · {settings.anonMaxGlobal ?? 20} max · {settings.anonMaxTtlMinutes ?? 120}m TTL)
-              </span>
+              <span className="font-mono text-[11px] text-slate-500">(1 active/IP)</span>
             </label>
-            <div>Default tunnels: <span className="font-mono text-slate-900 font-semibold">{settings.defaultMaxApps < 0 ? '∞' : settings.defaultMaxApps}</span></div>
-            <div>Default TCP/UDP ports: <span className="font-mono text-slate-900 font-semibold">{settings.defaultMaxPorts}</span></div>
-            <div>Default custom domains: <span className="font-mono text-slate-900 font-semibold">{settings.defaultMaxCustomDomains}</span></div>
           </div>
-        </div>
+
+          <div className="grid sm:grid-cols-2 lg:grid-cols-5 gap-3 text-xs pt-2 border-t border-slate-200">
+            <label className="block space-y-1">
+              <span className="flex items-center justify-between gap-1 text-[11px] font-medium text-slate-600">
+                <span>Default tunnels</span>
+                <span className="inline-flex items-center gap-1 text-[10px] font-normal text-slate-500 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={settingsDraft.defaultUnlimitedApps}
+                    onChange={e => setSettingsDraft(d => ({ ...d, defaultUnlimitedApps: e.target.checked }))}
+                  />
+                  ∞
+                </span>
+              </span>
+              <input
+                type="number"
+                min={0}
+                max={1000}
+                disabled={settingsDraft.defaultUnlimitedApps}
+                value={settingsDraft.defaultUnlimitedApps ? '' : settingsDraft.defaultMaxApps}
+                onChange={e => setSettingsDraft(d => ({ ...d, defaultMaxApps: e.target.value }))}
+                placeholder="Unlimited (∞)"
+                className="w-full rounded-lg bg-white border border-slate-300 px-2.5 py-1.5 text-xs font-mono text-slate-900 placeholder-slate-400 disabled:opacity-50 focus:outline-none focus:border-emerald-600"
+              />
+            </label>
+
+            <label className="block space-y-1">
+              <span className="block text-[11px] font-medium text-slate-600">Default TCP/UDP ports</span>
+              <input
+                type="number"
+                min={0}
+                max={10000}
+                value={settingsDraft.defaultMaxPorts}
+                onChange={e => setSettingsDraft(d => ({ ...d, defaultMaxPorts: e.target.value }))}
+                className="w-full rounded-lg bg-white border border-slate-300 px-2.5 py-1.5 text-xs font-mono text-slate-900 focus:outline-none focus:border-emerald-600"
+              />
+            </label>
+
+            <label className="block space-y-1">
+              <span className="block text-[11px] font-medium text-slate-600">Default custom domains</span>
+              <input
+                type="number"
+                min={0}
+                max={1000}
+                value={settingsDraft.defaultMaxCustomDomains}
+                onChange={e => setSettingsDraft(d => ({ ...d, defaultMaxCustomDomains: e.target.value }))}
+                className="w-full rounded-lg bg-white border border-slate-300 px-2.5 py-1.5 text-xs font-mono text-slate-900 focus:outline-none focus:border-emerald-600"
+              />
+            </label>
+
+            <label className="block space-y-1">
+              <span className="block text-[11px] font-medium text-slate-600">Anon max concurrent</span>
+              <input
+                type="number"
+                min={1}
+                max={200}
+                value={settingsDraft.anonMaxGlobal}
+                onChange={e => setSettingsDraft(d => ({ ...d, anonMaxGlobal: e.target.value }))}
+                title="Maximum active anonymous quick tunnels globally (1-200)"
+                className="w-full rounded-lg bg-white border border-slate-300 px-2.5 py-1.5 text-xs font-mono text-slate-900 focus:outline-none focus:border-emerald-600"
+              />
+            </label>
+
+            <label className="block space-y-1">
+              <span className="block text-[11px] font-medium text-slate-600">Anon max TTL (min)</span>
+              <input
+                type="number"
+                min={5}
+                max={1440}
+                value={settingsDraft.anonMaxTtlMinutes}
+                onChange={e => setSettingsDraft(d => ({ ...d, anonMaxTtlMinutes: e.target.value }))}
+                title="Max lifetime of an anonymous quick tunnel (5-1440 min)"
+                className="w-full rounded-lg bg-white border border-slate-300 px-2.5 py-1.5 text-xs font-mono text-slate-900 focus:outline-none focus:border-emerald-600"
+              />
+            </label>
+          </div>
+        </form>
       )}
 
       <div className="grid lg:grid-cols-2 gap-4">
