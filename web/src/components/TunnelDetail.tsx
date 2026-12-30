@@ -17,6 +17,10 @@ export function TunnelDetail({ app, session, isAdmin, onBack, onChanged }: Props
   const [tlsDomain, setTlsDomain] = useState((app.domains || [])[0] || '')
   const [tlsALPN, setTlsALPN] = useState('postgresql')
   const [tlsMode, setTlsMode] = useState<'terminate' | 'passthrough'>('terminate')
+  const [ipAllowlist, setIpAllowlist] = useState(app.access?.ipAllowlist || '')
+  const [basicUser, setBasicUser] = useState(app.access?.basicUser || '')
+  const [basicPass, setBasicPass] = useState('')
+  const [accessToken, setAccessToken] = useState('')
   const [busy, setBusy] = useState('')
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
@@ -26,7 +30,9 @@ export function TunnelDetail({ app, session, isAdmin, onBack, onChanged }: Props
   useEffect(() => {
     setDomainsText((app.domains || []).join('\n'))
     setTlsDomain(prev => prev || (app.domains || [])[0] || '')
-  }, [app.id, app.domains])
+    setIpAllowlist(app.access?.ipAllowlist || '')
+    setBasicUser(app.access?.basicUser || '')
+  }, [app.id, app.domains, app.access])
 
   async function loadEvents() {
     try {
@@ -437,6 +443,116 @@ export function TunnelDetail({ app, session, isAdmin, onBack, onChanged }: Props
             ))}
           </div>
         )}
+      </div>
+
+      <div className="rounded-2xl bg-white border border-slate-200 p-5 space-y-4 shadow-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="text-sm font-semibold text-slate-900">Access Gate (Edge Protection)</h3>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Optional mini Cloudflare Access for HTTP routes: block unwanted traffic before it ever reaches your machine.
+            </p>
+          </div>
+          {(app.access?.ipAllowlist || app.access?.hasBasicAuth || app.access?.hasToken) && (
+            <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-700">
+              PROTECTED
+            </span>
+          )}
+        </div>
+
+        <div className="grid sm:grid-cols-2 gap-3 text-xs">
+          <div className="sm:col-span-2">
+            <label className="block font-medium text-slate-700 mb-1">IP / CIDR allowlist (comma-separated, blank = allow all)</label>
+            <input
+              value={ipAllowlist}
+              onChange={e => setIpAllowlist(e.target.value)}
+              placeholder="203.0.113.10/32, 10.0.0.0/8"
+              className="w-full rounded-lg bg-white border border-slate-300 px-3 py-1.5 font-mono text-slate-900"
+            />
+          </div>
+          <div>
+            <label className="block font-medium text-slate-700 mb-1">
+              Basic Auth username {app.access?.hasBasicAuth && <span className="text-emerald-700">(active)</span>}
+            </label>
+            <input
+              value={basicUser}
+              onChange={e => setBasicUser(e.target.value)}
+              placeholder="demo"
+              className="w-full rounded-lg bg-white border border-slate-300 px-3 py-1.5 text-slate-900"
+            />
+          </div>
+          <div>
+            <label className="block font-medium text-slate-700 mb-1">Basic Auth password (leave blank to keep)</label>
+            <input
+              type="password"
+              value={basicPass}
+              onChange={e => setBasicPass(e.target.value)}
+              placeholder="••••••••"
+              className="w-full rounded-lg bg-white border border-slate-300 px-3 py-1.5 text-slate-900"
+            />
+          </div>
+          <div className="sm:col-span-2">
+            <label className="block font-medium text-slate-700 mb-1">
+              Access header token (<code className="text-slate-600">X-TunnelGate-Token</code> / <code className="text-slate-600">Bearer</code> / <code className="text-slate-600">?tg_token=</code>){' '}
+              {app.access?.hasToken && <span className="text-emerald-700">(active)</span>}
+            </label>
+            <input
+              type="password"
+              value={accessToken}
+              onChange={e => setAccessToken(e.target.value)}
+              placeholder="Min 8 chars — leave blank to keep current"
+              className="w-full rounded-lg bg-white border border-slate-300 px-3 py-1.5 font-mono text-slate-900"
+            />
+          </div>
+        </div>
+
+        <div className="flex flex-wrap gap-2 text-xs">
+          <button
+            type="button"
+            disabled={!!busy}
+            onClick={() => runAction('access-save', async () => {
+              const access: Record<string, unknown> = { ipAllowlist: ipAllowlist.trim(), basicUser: basicUser.trim() }
+              if (basicPass) access.basicPass = basicPass
+              if (accessToken) access.token = accessToken
+              await api(`/api/apps/${app.id}`, { method: 'PATCH', body: JSON.stringify({ access }) })
+              setBasicPass('')
+              setAccessToken('')
+              setNotice('Access gate saved.')
+            })}
+            className="px-3 py-1.5 font-semibold rounded-lg bg-slate-900 hover:bg-slate-800 text-white cursor-pointer"
+          >
+            Save access gate
+          </button>
+          {app.access?.hasBasicAuth && (
+            <button
+              type="button"
+              disabled={!!busy}
+              onClick={() => runAction('access-clear-basic', async () => {
+                await api(`/api/apps/${app.id}`, { method: 'PATCH', body: JSON.stringify({ access: { clearBasicAuth: true } }) })
+                setBasicUser('')
+                setBasicPass('')
+                setNotice('Basic Auth cleared.')
+              })}
+              className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer"
+            >
+              Clear Basic Auth
+            </button>
+          )}
+          {app.access?.hasToken && (
+            <button
+              type="button"
+              disabled={!!busy}
+              onClick={() => runAction('access-clear-tok', async () => {
+                await api(`/api/apps/${app.id}`, { method: 'PATCH', body: JSON.stringify({ access: { clearToken: true } }) })
+                setAccessToken('')
+                setNotice('Access token cleared.')
+              })}
+              className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer"
+            >
+              Clear token
+            </button>
+          )}
+        </div>
       </div>
 
       <div className="rounded-2xl bg-white border border-slate-200 p-5 shadow-xs">

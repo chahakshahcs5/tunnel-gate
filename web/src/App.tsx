@@ -254,6 +254,10 @@ export default function App() {
                       )}
 
                       <div className="flex flex-wrap gap-1.5 text-[11px] font-mono text-slate-700">
+                        {a.ephemeral && <span className="px-2 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-700">TEMP</span>}
+                        {(a.access?.ipAllowlist || a.access?.hasBasicAuth || a.access?.hasToken) && (
+                          <span className="px-2 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-700">GATED</span>
+                        )}
                         {nTLS > 0 && <span className="px-2 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-700">TLS: {nTLS}</span>}
                         {nTCP > 0 && <span className="px-2 py-0.5 rounded bg-slate-100 border border-slate-200">TCP: {nTCP}</span>}
                         {nUDP > 0 && <span className="px-2 py-0.5 rounded bg-sky-50 border border-sky-200 text-sky-700">UDP: {nUDP}</span>}

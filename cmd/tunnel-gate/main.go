@@ -42,7 +42,7 @@ import (
 	"tunnel-gate/internal/transport"
 )
 
-const version = "0.4.0"
+const version = "0.5.0"
 
 // TLSRule authorizes an app to expose a hostname + ALPN protocol on shared port 443.
 type TLSRule struct {
@@ -68,8 +68,10 @@ type App struct {
 	Domains            []string    `json:"domains,omitempty"`
 	TCPPorts           []PortRange `json:"tcpPorts,omitempty"`
 	UDPPorts           []PortRange `json:"udpPorts,omitempty"`
-	TLSRules           []TLSRule   `json:"tlsRoutes,omitempty"`
-	Disabled           bool        `json:"disabled,omitempty"`
+	TLSRules           []TLSRule    `json:"tlsRoutes,omitempty"`
+	Access             AccessConfig `json:"-"`
+	Ephemeral          bool         `json:"ephemeral,omitempty"`
+	Disabled           bool         `json:"disabled,omitempty"`
 	AllowSelfDomains   bool        `json:"allowSelfDomains,omitempty"`
 	AllowSelfPorts     bool        `json:"allowSelfPorts,omitempty"`
 	AllowSpecificPorts bool        `json:"allowSpecificPorts,omitempty"`
@@ -222,7 +224,7 @@ func main() {
 	}
 	proxySrv := &http.Server{
 		Addr:              s.httpAddr,
-		Handler:           s.proxy,
+		Handler:           s.httpProxyHandler(),
 		ReadHeaderTimeout: 15 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
@@ -302,7 +304,7 @@ func newServer(addr, httpAddr, dataPath, adminToken, reservedHost string, log *s
 					Remote: clientIP(r),
 					Detail: fmt.Sprintf("host=%s err=no live tunnel", host),
 				})
-				http.Error(w, "no tunnel connected for "+host+"\n", http.StatusBadGateway)
+				s.writeOfflineResponse(w, r, host, "Tunnel is offline", http.StatusBadGateway)
 				return
 			}
 			if as := s.findSessionForHost(host); as != nil {
@@ -317,7 +319,7 @@ func newServer(addr, httpAddr, dataPath, adminToken, reservedHost string, log *s
 				})
 			}
 			s.log.Warn("http proxy error", "host", r.Host, "err", err)
-			http.Error(w, "tunnel upstream error\n", http.StatusBadGateway)
+			s.writeOfflineResponse(w, r, host, "Upstream unreachable", http.StatusBadGateway)
 		},
 	}
 	return s
@@ -561,6 +563,26 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 		Remote:  remote,
 	})
 	s.log.Info("tunnel disconnected", "app", app.Name)
+	if app.Ephemeral {
+		go func(id, name string) {
+			time.Sleep(15 * time.Second)
+			s.mu.Lock()
+			if _, reconnected := s.sessions[id]; reconnected {
+				s.mu.Unlock()
+				return
+			}
+			cur, ok := s.apps[id]
+			if !ok || !cur.Ephemeral {
+				s.mu.Unlock()
+				return
+			}
+			delete(s.apps, id)
+			_ = s.removeAppLocked(id)
+			s.mu.Unlock()
+			s.audit.record(AuditEvent{Action: "app.ephemeral_cleanup", Actor: "system", AppID: id, AppName: name})
+			s.log.Info("ephemeral tunnel cleaned up", "id", id, "name", name)
+		}(app.ID, app.Name)
+	}
 }
 
 func (s *Server) dropSession(as *activeSession) {
@@ -844,8 +866,10 @@ type appInput struct {
 	Domains            []string  `json:"domains"`
 	TCPPorts           []string  `json:"tcpPorts"`
 	UDPPorts           []string  `json:"udpPorts"`
-	TLSRules           []TLSRule `json:"tlsRoutes"`
-	AllocateTCP        int       `json:"allocateTcp"`
+	TLSRules           []TLSRule    `json:"tlsRoutes"`
+	Access             *AccessInput `json:"access"`
+	Ephemeral          bool         `json:"ephemeral"`
+	AllocateTCP        int          `json:"allocateTcp"`
 	AllocateUDP        int      `json:"allocateUdp"`
 	Disabled           *bool    `json:"disabled"`
 	AllowSelfDomains   *bool    `json:"allowSelfDomains"`
@@ -856,13 +880,16 @@ type appInput struct {
 
 type appView struct {
 	App
-	Online bool `json:"online"`
+	Access *AccessView `json:"access,omitempty"`
+	Online bool        `json:"online"`
 }
 
 func (s *Server) appViewLocked(a App) appView {
+	av := a.Access.view()
 	a.SecretHash = ""
+	a.Access = AccessConfig{}
 	_, online := s.sessions[a.ID]
-	return appView{App: a, Online: online}
+	return appView{App: a, Access: av, Online: online}
 }
 
 func (s *Server) handleListApps(w http.ResponseWriter, _ *http.Request, c caller) {
@@ -901,7 +928,12 @@ func (s *Server) handleCreateApp(w http.ResponseWriter, r *http.Request, c calle
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "explicit ports are admin-only; use allocateTcp/allocateUdp for auto-assigned ports"})
 		return
 	}
-	name, err := sanitizeAppName(in.Name)
+	rawName := in.Name
+	if in.Ephemeral && strings.TrimSpace(rawName) == "" {
+		suf, _ := randomHex(3)
+		rawName = "quick-" + suf
+	}
+	name, err := sanitizeAppName(rawName)
 	if err != nil {
 		writeJSON(w, 400, map[string]any{"error": err.Error()})
 		return
@@ -938,6 +970,11 @@ func (s *Server) handleCreateApp(w http.ResponseWriter, r *http.Request, c calle
 	}
 	if in.AllocateTCP < 0 || in.AllocateTCP > 50 || in.AllocateUDP < 0 || in.AllocateUDP > 50 {
 		writeJSON(w, 400, map[string]any{"error": "allocateTcp and allocateUdp must be between 0 and 50"})
+		return
+	}
+	accessCfg, err := applyAccessInput(AccessConfig{}, in.Access)
+	if err != nil {
+		writeJSON(w, 400, map[string]any{"error": err.Error()})
 		return
 	}
 	id, err := randomHex(8)
@@ -1032,6 +1069,8 @@ func (s *Server) handleCreateApp(w http.ResponseWriter, r *http.Request, c calle
 		TCPPorts:           tcpPorts,
 		UDPPorts:           udpPorts,
 		TLSRules:           tlsRules,
+		Access:             accessCfg,
+		Ephemeral:          in.Ephemeral,
 		AllowSelfDomains:   allowSelfDomains,
 		AllowSelfPorts:     allowSelfPorts,
 		AllowSpecificPorts: allowSpecificPorts,
@@ -1166,6 +1205,15 @@ func (s *Server) handleUpdateApp(w http.ResponseWriter, r *http.Request, c calle
 			}
 		}
 		app.TLSRules = rules
+	}
+	if in.Access != nil {
+		nextAcc, aerr := applyAccessInput(app.Access, in.Access)
+		if aerr != nil {
+			s.mu.Unlock()
+			writeJSON(w, 400, map[string]any{"error": aerr.Error()})
+			return
+		}
+		app.Access = nextAcc
 	}
 	wasDisabled := app.Disabled
 	if in.Disabled != nil {

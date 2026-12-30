@@ -9,6 +9,13 @@ export interface TLSRule {
   mode?: 'terminate' | 'passthrough'
 }
 
+export interface AccessView {
+  ipAllowlist?: string
+  basicUser?: string
+  hasBasicAuth?: boolean
+  hasToken?: boolean
+}
+
 export interface TunnelApp {
   id: string
   ownerUserId?: string
@@ -17,6 +24,8 @@ export interface TunnelApp {
   tcpPorts?: PortRange[]
   udpPorts?: PortRange[]
   tlsRoutes?: TLSRule[]
+  access?: AccessView
+  ephemeral?: boolean
   disabled?: boolean
   allowSelfDomains?: boolean
   allowSelfPorts?: boolean

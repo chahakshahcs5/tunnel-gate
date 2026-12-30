@@ -107,6 +107,9 @@ flowchart LR
 2. Save clientConfig to tunnel-client.json and run:
    tunnel-client -config tunnel-client.json
    - tunnel-client polls tunnel-client.json every 2s (-reload-interval) and reconnects immediately on route changes.
+   - Quick ephemeral share (auto-creates quick-xxxxxx.<defaultDomain> and deletes on Ctrl+C):
+     tunnel-client share 3000 --server https://%s --token tg_pat_... [--ip-allow CIDR] [--basic-user u --basic-pass p] [--access-token tok]
+   - Per-tunnel HTTP Access Gate: pass "access": {"ipAllowlist":"...","basicUser":"...","basicPass":"...","token":"..."} on POST/PATCH /api/apps. Browsers hitting an offline tunnel see a branded auto-retrying HTML page (APIs get 502).
    - Check your registration & live status from the client side with:
      tunnel-client -config tunnel-client.json -whoami
    - Unregister yourself from the client side with:
@@ -152,7 +155,7 @@ flowchart LR
 ### Admin (role=admin or Bearer <admin-token>)
 - GET /api/info                     -> gateway info, firewall pool, used/free/suggested ports, warnings
 - GET /api/sessions                 -> live tunnels with byte/request/error counters
-- GET /api/audit                    -> audit log (?app=<id>&action=<name>&limit=100)
+- GET /api/audit                    -> audit log (?q=&action=&app=&actor=&sort=&limit=100&offset=0)
 - GET/POST/PATCH/DELETE /api/admin/users[/{id}]   -> manage users, roles, quotas, suspend/ban
 - GET/POST/DELETE /api/admin/invites[/{id}]       -> manage invite codes
 - GET/PATCH /api/admin/settings                   -> toggle open signup and default quotas
@@ -165,7 +168,7 @@ flowchart LR
 - **502 (malformed HTTP status code):** Your target replied raw non-HTTP bytes to an HTTPS request; use a raw TCP port instead or run an HTTP server.
 - **TCP/UDP port timeout despite tunnel-gate listening:** The port is outside the OS firewall or cloud NSG/security group. Check warnings in /api/info.
 - **409 overlap / conflict:** Another app already owns that domain or port range. Pick from freeTcpPorts / freeUdpPorts in /api/info.
-`, defaultDom, panel, panel, panel, version, fwTCP, fwUDP, tcpEx, panel, tcpExRange, udpExRange, tcpEx, tcpEx)
+`, defaultDom, panel, panel, panel, version, fwTCP, fwUDP, tcpEx, panel, tcpExRange, udpExRange, panel, tcpEx, tcpEx)
 
 	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")

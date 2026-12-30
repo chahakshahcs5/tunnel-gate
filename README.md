@@ -86,6 +86,7 @@ flowchart LR
 - `-whoami` — print this client's `/api/me` config, live stats, and firewall pool and exit
 - `-unregister` — call `DELETE /api/me` to remove this client's registration and exit
 - `tunnel-client connect --host <domain> [--port 443] [--alpn tg-tcp] [--listen 127.0.0.1:5432] [--insecure]` — wrap any legacy plaintext TCP client (SSH `ProxyCommand`, Postgres `<17`, MySQL) over port `443` via TLS SNI + ALPN
+- `tunnel-client share <port|target> [--server URL] [--token tg_pat_...] [--name my-demo] [--ip-allow CIDR] [--basic-user u --basic-pass p] [--access-token tok]` — quick ephemeral HTTPS tunnel that auto-deletes on `Ctrl+C`
 
 ### Zero-port TCP examples (`:443`)
 

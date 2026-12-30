@@ -118,7 +118,31 @@ psql -h 127.0.0.1 -p 5432 -U USER DB
 
 ---
 
-## 5. Expose Legacy Raw TCP or UDP (Direct Random Port)
+## 5. Quick Ephemeral Tunnels (`tunnel-client share`)
+
+Like `cloudflared tunnel --url localhost:3000`, expose any local port for a quick demo and auto-delete it when you press `Ctrl+C`:
+
+```bash
+export TUNNELGATE_SERVER=https://tunnel.example.com
+export TUNNELGATE_TOKEN=tg_pat_...
+
+# Public temporary HTTPS URL (auto-removed 15s after disconnect / immediately on Ctrl+C)
+tunnel-client share 3000
+
+# With built-in Access Gate (IP allowlist / Basic Auth / header token)
+tunnel-client share 3000 --name demo-app --ip-allow 203.0.113.10/32 --basic-user demo --basic-pass s3cr3t
+```
+
+## 6. Per-Tunnel Access Gate & Offline Pages
+
+On any HTTP tunnel (**Tunnels → select tunnel → Access Gate**), you can enable:
+- **IP / CIDR allowlist** (`403` for unauthorized IPs before hitting your laptop/phone).
+- **HTTP Basic Auth** (stored bcrypt-hashed).
+- **Access Token** (`X-TunnelGate-Token` header, `Authorization: Bearer`, or `?tg_token=`).
+
+When a tunnel's client is offline or disabled, browsers (`Accept: text/html`) receive a clean auto-retrying **Tunnel Offline** page (light/dark aware) while APIs/WebSockets receive plain `502`/`503`.
+
+## 7. Expose Legacy Raw TCP or UDP (Direct Random Port)
 
 Use this when clients cannot use port `443` TLS (older DB URLs without a helper, game servers, DNS UDP).
 
