@@ -26,6 +26,7 @@ type HTTPRoute struct {
 
 type PortRoute struct {
 	PublicPort int    `json:"publicPort"`
+	BindIP     string `json:"bindIP,omitempty"`
 	Target     string `json:"target"`
 }
 
@@ -53,10 +54,11 @@ type ServerAck struct {
 }
 
 type StreamHeader struct {
-	Kind string `json:"kind"` // "http", "tcp", "udp", "tls"
-	Host string `json:"host,omitempty"`
-	Port int    `json:"port,omitempty"`
-	ALPN string `json:"alpn,omitempty"`
+	Kind   string `json:"kind"` // "http", "tcp", "udp", "tls"
+	Host   string `json:"host,omitempty"`
+	Port   int    `json:"port,omitempty"`
+	BindIP string `json:"bindIP,omitempty"`
+	ALPN   string `json:"alpn,omitempty"`
 }
 
 func YamuxConfig() *yamux.Config {

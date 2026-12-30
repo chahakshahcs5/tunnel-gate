@@ -17,8 +17,8 @@ func TestDefaultDomainUniqueNameAndDynamicPortLeasing(t *testing.T) {
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	s := newServer("127.0.0.1:0", "127.0.0.1:0", filepath.Join(dir, "apps.json"), "admin-tok", "tunnelgate.example.com", log)
 	s.defaultDomain = "trytunnelgate.example.com"
-	s.fwTCP = []PortRange{{10000, 10020}}
-	s.fwUDP = []PortRange{{10000, 10020}}
+	s.fwTCP = []PortRange{{Start: 10000, End: 10020}}
+	s.fwUDP = []PortRange{{Start: 10000, End: 10020}}
 	s.audit = newAuditLog(filepath.Join(dir, "audit.jsonl"))
 	h := s.controlRoutes()
 

@@ -91,6 +91,9 @@ func sortedPortRoutes(in []transport.PortRoute) []transport.PortRoute {
 		if out[i].PublicPort != out[j].PublicPort {
 			return out[i].PublicPort < out[j].PublicPort
 		}
+		if out[i].BindIP != out[j].BindIP {
+			return out[i].BindIP < out[j].BindIP
+		}
 		return out[i].Target < out[j].Target
 	})
 	return out
@@ -312,7 +315,7 @@ func handleStream(cfg Config, stream *yamux.Stream, log *slog.Logger) {
 		}
 		transport.Bridge(stream, up)
 	case "tcp":
-		target := matchPortTarget(cfg.TCP, hdr.Port)
+		target := matchPortTarget(cfg.TCP, hdr.Port, hdr.BindIP)
 		if target == "" {
 			return
 		}
@@ -334,7 +337,7 @@ func handleStream(cfg Config, stream *yamux.Stream, log *slog.Logger) {
 		}
 		transport.Bridge(stream, up)
 	case "udp":
-		target := matchPortTarget(cfg.UDP, hdr.Port)
+		target := matchPortTarget(cfg.UDP, hdr.Port, hdr.BindIP)
 		if target == "" {
 			return
 		}
@@ -405,9 +408,14 @@ func matchHTTPTarget(routes []transport.HTTPRoute, host string) string {
 	return ""
 }
 
-func matchPortTarget(routes []transport.PortRoute, port int) string {
+func matchPortTarget(routes []transport.PortRoute, port int, bindIP string) string {
 	for _, rt := range routes {
-		if rt.PublicPort == port {
+		if rt.PublicPort == port && rt.BindIP == bindIP {
+			return rt.Target
+		}
+	}
+	for _, rt := range routes {
+		if rt.PublicPort == port && rt.BindIP == "" {
 			return rt.Target
 		}
 	}

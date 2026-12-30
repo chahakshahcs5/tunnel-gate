@@ -28,6 +28,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httputil"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -52,12 +53,56 @@ type TLSRule struct {
 }
 
 type PortRange struct {
-	Start int `json:"start"`
-	End   int `json:"end"`
+	Start  int    `json:"start"`
+	End    int    `json:"end"`
+	BindIP string `json:"bindIP,omitempty"`
 }
 
 func (r PortRange) Contains(p int) bool {
 	return p > 0 && p >= r.Start && p <= r.End
+}
+
+type portBind struct {
+	Port   int
+	BindIP string
+}
+
+func (pb portBind) label() string {
+	if pb.BindIP == "" {
+		return strconv.Itoa(pb.Port)
+	}
+	return net.JoinHostPort(pb.BindIP, strconv.Itoa(pb.Port))
+}
+
+func normalizeBindIP(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", nil
+	}
+	s = strings.TrimPrefix(strings.TrimSuffix(s, "]"), "[")
+	addr, err := netip.ParseAddr(s)
+	if err != nil {
+		return "", fmt.Errorf("invalid bindIP %q", raw)
+	}
+	return addr.Unmap().String(), nil
+}
+
+func bindIPsConflict(a, b string) bool {
+	if a == "" || b == "" {
+		return true
+	}
+	return a == b
+}
+
+func listenNetworkForBind(base, bindIP string) (string, string) {
+	if bindIP == "" {
+		return base, ""
+	}
+	addr, err := netip.ParseAddr(bindIP)
+	if err == nil && addr.Is4() {
+		return base + "4", bindIP
+	}
+	return base + "6", bindIP
 }
 
 type App struct {
@@ -507,7 +552,7 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 		_ = sess.Close()
 		return
 	}
-	domains, tcpPorts, udpPorts, tlsRoutes, err := s.validateHello(app, hello)
+	domains, tcpBinds, udpBinds, tlsRoutes, err := s.validateHello(app, hello)
 	if err != nil {
 		_ = transport.WriteFrame(regStream, transport.ServerAck{OK: false, Error: err.Error()})
 		_ = regStream.Close()
@@ -522,6 +567,15 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 		})
 		s.log.Warn("tunnel registration rejected", "app", app.Name, "err", err)
 		return
+	}
+
+	tcpPorts := make([]int, 0, len(tcpBinds))
+	for _, b := range tcpBinds {
+		tcpPorts = append(tcpPorts, b.Port)
+	}
+	udpPorts := make([]int, 0, len(udpBinds))
+	for _, b := range udpBinds {
+		udpPorts = append(udpPorts, b.Port)
 	}
 
 	s.mu.Lock()
@@ -548,27 +602,37 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 		tlsRoutes:   tlsRoutes,
 		closed:      make(chan struct{}),
 	}
-	for _, port := range tcpPorts {
-		ln, lerr := net.Listen("tcp", fmt.Sprintf(":%d", port))
+	for _, b := range tcpBinds {
+		netName, ip := listenNetworkForBind("tcp", b.BindIP)
+		addr := fmt.Sprintf(":%d", b.Port)
+		if ip != "" {
+			addr = net.JoinHostPort(ip, strconv.Itoa(b.Port))
+		}
+		ln, lerr := net.Listen(netName, addr)
 		if lerr != nil {
 			as.closeAll()
-			_ = transport.WriteFrame(regStream, transport.ServerAck{OK: false, Error: fmt.Sprintf("tcp listen %d: %v", port, lerr)})
+			_ = transport.WriteFrame(regStream, transport.ServerAck{OK: false, Error: fmt.Sprintf("tcp listen %s: %v", b.label(), lerr)})
 			_ = regStream.Close()
 			return
 		}
 		as.closers = append(as.closers, ln)
-		go s.serveTCPListener(as, port, ln)
+		go s.serveTCPListener(as, b.Port, b.BindIP, ln)
 	}
-	for _, port := range udpPorts {
-		pc, uerr := net.ListenPacket("udp", fmt.Sprintf(":%d", port))
+	for _, b := range udpBinds {
+		netName, ip := listenNetworkForBind("udp", b.BindIP)
+		addr := fmt.Sprintf(":%d", b.Port)
+		if ip != "" {
+			addr = net.JoinHostPort(ip, strconv.Itoa(b.Port))
+		}
+		pc, uerr := net.ListenPacket(netName, addr)
 		if uerr != nil {
 			as.closeAll()
-			_ = transport.WriteFrame(regStream, transport.ServerAck{OK: false, Error: fmt.Sprintf("udp listen %d: %v", port, uerr)})
+			_ = transport.WriteFrame(regStream, transport.ServerAck{OK: false, Error: fmt.Sprintf("udp listen %s: %v", b.label(), uerr)})
 			_ = regStream.Close()
 			return
 		}
 		as.closers = append(as.closers, pc)
-		go s.serveUDPListener(as, port, pc)
+		go s.serveUDPListener(as, b.Port, b.BindIP, pc)
 	}
 
 	s.mu.Lock()
@@ -650,7 +714,7 @@ func (s *Server) dropSession(as *activeSession) {
 	}
 }
 
-func (s *Server) validateHello(app App, h transport.ClientHello) (domains []string, tcpPorts, udpPorts []int, tlsRoutes []transport.TLSRoute, err error) {
+func (s *Server) validateHello(app App, h transport.ClientHello) (domains []string, tcpBinds, udpBinds []portBind, tlsRoutes []transport.TLSRoute, err error) {
 	seenD := map[string]bool{}
 	for _, rt := range h.HTTP {
 		for _, raw := range rt.Domains {
@@ -667,25 +731,47 @@ func (s *Server) validateHello(app App, h transport.ClientHello) (domains []stri
 			}
 		}
 	}
-	seenTCP := map[int]bool{}
+	seenTCP := map[portBind]bool{}
 	for _, rt := range h.TCP {
-		if !portListAllows(app.TCPPorts, rt.PublicPort) {
-			return nil, nil, nil, nil, fmt.Errorf("tcp port %d is not registered for app %s", rt.PublicPort, app.Name)
+		bip, berr := normalizeBindIP(rt.BindIP)
+		if berr != nil {
+			return nil, nil, nil, nil, fmt.Errorf("tcp port %d: %w", rt.PublicPort, berr)
 		}
-		if !seenTCP[rt.PublicPort] {
-			seenTCP[rt.PublicPort] = true
-			tcpPorts = append(tcpPorts, rt.PublicPort)
+		if !portListAllowsBind(app.TCPPorts, rt.PublicPort, bip) {
+			return nil, nil, nil, nil, fmt.Errorf("tcp port %s is not registered for app %s", (portBind{Port: rt.PublicPort, BindIP: bip}).label(), app.Name)
 		}
+		key := portBind{Port: rt.PublicPort, BindIP: bip}
+		if seenTCP[key] {
+			continue
+		}
+		for existing := range seenTCP {
+			if existing.Port == key.Port && bindIPsConflict(existing.BindIP, key.BindIP) {
+				return nil, nil, nil, nil, fmt.Errorf("tcp bind %s conflicts with %s", key.label(), existing.label())
+			}
+		}
+		seenTCP[key] = true
+		tcpBinds = append(tcpBinds, key)
 	}
-	seenUDP := map[int]bool{}
+	seenUDP := map[portBind]bool{}
 	for _, rt := range h.UDP {
-		if !portListAllows(app.UDPPorts, rt.PublicPort) {
-			return nil, nil, nil, nil, fmt.Errorf("udp port %d is not registered for app %s", rt.PublicPort, app.Name)
+		bip, berr := normalizeBindIP(rt.BindIP)
+		if berr != nil {
+			return nil, nil, nil, nil, fmt.Errorf("udp port %d: %w", rt.PublicPort, berr)
 		}
-		if !seenUDP[rt.PublicPort] {
-			seenUDP[rt.PublicPort] = true
-			udpPorts = append(udpPorts, rt.PublicPort)
+		if !portListAllowsBind(app.UDPPorts, rt.PublicPort, bip) {
+			return nil, nil, nil, nil, fmt.Errorf("udp port %s is not registered for app %s", (portBind{Port: rt.PublicPort, BindIP: bip}).label(), app.Name)
 		}
+		key := portBind{Port: rt.PublicPort, BindIP: bip}
+		if seenUDP[key] {
+			continue
+		}
+		for existing := range seenUDP {
+			if existing.Port == key.Port && bindIPsConflict(existing.BindIP, key.BindIP) {
+				return nil, nil, nil, nil, fmt.Errorf("udp bind %s conflicts with %s", key.label(), existing.label())
+			}
+		}
+		seenUDP[key] = true
+		udpBinds = append(udpBinds, key)
 	}
 	for _, rt := range h.TLS {
 		alpn := strings.ToLower(strings.TrimSpace(rt.ALPN))
@@ -720,10 +806,10 @@ func (s *Server) validateHello(app App, h transport.ClientHello) (domains []stri
 			return nil, nil, nil, nil, fmt.Errorf("tls route alpn %q has no domains", rt.ALPN)
 		}
 	}
-	return domains, tcpPorts, udpPorts, tlsRoutes, nil
+	return domains, tcpBinds, udpBinds, tlsRoutes, nil
 }
 
-func (s *Server) serveTCPListener(as *activeSession, port int, ln net.Listener) {
+func (s *Server) serveTCPListener(as *activeSession, port int, bindIP string, ln net.Listener) {
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
@@ -737,7 +823,7 @@ func (s *Server) serveTCPListener(as *activeSession, port int, ln net.Listener) 
 				s.totalErrors.Add(1)
 				return
 			}
-			if err := transport.WriteFrame(stream, transport.StreamHeader{Kind: "tcp", Port: port}); err != nil {
+			if err := transport.WriteFrame(stream, transport.StreamHeader{Kind: "tcp", Port: port, BindIP: bindIP}); err != nil {
 				_ = stream.Close()
 				as.recordError("tcp header: " + err.Error())
 				s.totalErrors.Add(1)
@@ -760,7 +846,7 @@ type udpPeer struct {
 	lastSeen time.Time
 }
 
-func (s *Server) serveUDPListener(as *activeSession, port int, pc net.PacketConn) {
+func (s *Server) serveUDPListener(as *activeSession, port int, bindIP string, pc net.PacketConn) {
 	var mu sync.Mutex
 	peers := map[string]*udpPeer{}
 	buf := make([]byte, 65535)
@@ -807,7 +893,7 @@ func (s *Server) serveUDPListener(as *activeSession, port int, pc net.PacketConn
 				mu.Unlock()
 				continue
 			}
-			if werr := transport.WriteFrame(stream, transport.StreamHeader{Kind: "udp", Port: port}); werr != nil {
+			if werr := transport.WriteFrame(stream, transport.StreamHeader{Kind: "udp", Port: port, BindIP: bindIP}); werr != nil {
 				_ = stream.Close()
 				mu.Unlock()
 				continue
@@ -1380,7 +1466,11 @@ func (s *Server) renderClientConfig(app App, secret string) map[string]any {
 	var tcp []map[string]any
 	for _, r := range app.TCPPorts {
 		if r.Start == r.End {
-			tcp = append(tcp, map[string]any{"publicPort": r.Start, "target": fmt.Sprintf("127.0.0.1:%d", r.Start)})
+			entry := map[string]any{"publicPort": r.Start, "target": fmt.Sprintf("127.0.0.1:%d", r.Start)}
+			if r.BindIP != "" {
+				entry["bindIP"] = r.BindIP
+			}
+			tcp = append(tcp, entry)
 		}
 	}
 	if len(tcp) > 0 {
@@ -1389,7 +1479,11 @@ func (s *Server) renderClientConfig(app App, secret string) map[string]any {
 	var udp []map[string]any
 	for _, r := range app.UDPPorts {
 		if r.Start == r.End {
-			udp = append(udp, map[string]any{"publicPort": r.Start, "target": fmt.Sprintf("127.0.0.1:%d", r.Start)})
+			entry := map[string]any{"publicPort": r.Start, "target": fmt.Sprintf("127.0.0.1:%d", r.Start)}
+			if r.BindIP != "" {
+				entry["bindIP"] = r.BindIP
+			}
+			udp = append(udp, entry)
 		}
 	}
 	if len(udp) > 0 {
@@ -1438,15 +1532,15 @@ func (s *Server) checkConflictsLocked(excludeID string, domains []string, tcpPor
 		}
 		for _, r := range tcpPorts {
 			for _, or := range other.TCPPorts {
-				if rangesOverlap(r, or) {
-					return fmt.Errorf("tcp port range %d-%d overlaps with %s", r.Start, r.End, other.Name)
+				if rangesOverlap(r, or) && bindIPsConflict(r.BindIP, or.BindIP) {
+					return fmt.Errorf("tcp port range %s overlaps with %s", formatPortRanges([]PortRange{r})[0], other.Name)
 				}
 			}
 		}
 		for _, r := range udpPorts {
 			for _, or := range other.UDPPorts {
-				if rangesOverlap(r, or) {
-					return fmt.Errorf("udp port range %d-%d overlaps with %s", r.Start, r.End, other.Name)
+				if rangesOverlap(r, or) && bindIPsConflict(r.BindIP, or.BindIP) {
+					return fmt.Errorf("udp port range %s overlaps with %s", formatPortRanges([]PortRange{r})[0], other.Name)
 				}
 			}
 		}
@@ -1489,6 +1583,18 @@ func portListAllows(allowed []PortRange, port int) bool {
 	return false
 }
 
+func portListAllowsBind(allowed []PortRange, port int, bindIP string) bool {
+	if port <= 0 {
+		return false
+	}
+	for _, r := range allowed {
+		if r.Contains(port) && (r.BindIP == "" || r.BindIP == bindIP) {
+			return true
+		}
+	}
+	return false
+}
+
 func rangesOverlap(a, b PortRange) bool {
 	return a.Start <= b.End && b.Start <= a.End
 }
@@ -1523,7 +1629,26 @@ func parsePortSpecs(raw []string) ([]PortRange, error) {
 		if s == "" {
 			continue
 		}
-		parts := strings.SplitN(s, "-", 2)
+		bindIP := ""
+		portSpec := s
+		if strings.HasPrefix(s, "[") {
+			if end := strings.IndexByte(s, ']'); end > 0 && end+1 < len(s) && s[end+1] == ':' {
+				var err error
+				bindIP, err = normalizeBindIP(s[1:end])
+				if err != nil {
+					return nil, err
+				}
+				portSpec = s[end+2:]
+			}
+		} else if i := strings.IndexByte(s, ':'); i > 0 && strings.Count(s, ":") == 1 {
+			var err error
+			bindIP, err = normalizeBindIP(s[:i])
+			if err != nil {
+				return nil, err
+			}
+			portSpec = s[i+1:]
+		}
+		parts := strings.SplitN(portSpec, "-", 2)
 		start, err := strconv.Atoi(strings.TrimSpace(parts[0]))
 		if err != nil || start < 1 || start > 65535 {
 			return nil, fmt.Errorf("invalid port %q", item)
@@ -1535,7 +1660,7 @@ func parsePortSpecs(raw []string) ([]PortRange, error) {
 				return nil, fmt.Errorf("invalid port range %q", item)
 			}
 		}
-		out = append(out, PortRange{Start: start, End: end})
+		out = append(out, PortRange{Start: start, End: end, BindIP: bindIP})
 	}
 	return out, nil
 }

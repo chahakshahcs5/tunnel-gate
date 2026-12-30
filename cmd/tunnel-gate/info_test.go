@@ -13,8 +13,8 @@ import (
 )
 
 func TestSubtractRanges(t *testing.T) {
-	pool := []PortRange{{15400, 15410}, {20000, 20005}}
-	used := []PortRange{{15400, 15401}, {15405, 15405}, {20002, 20005}}
+	pool := []PortRange{{Start: 15400, End: 15410}, {Start: 20000, End: 20005}}
+	used := []PortRange{{Start: 15400, End: 15401}, {Start: 15405, End: 15405}, {Start: 20002, End: 20005}}
 	got := formatPortRanges(subtractRanges(pool, used))
 	want := []string{"15402-15404", "15406-15410", "20000-20001"}
 	if strings.Join(got, ",") != strings.Join(want, ",") {
@@ -31,8 +31,8 @@ func TestDocsInfoSelfServiceRotateAndAuditIsolation(t *testing.T) {
 	auditPath := filepath.Join(dir, "audit.jsonl")
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	s := newServer("127.0.0.1:0", "127.0.0.1:0", dataPath, "admin-tok", "tunnel.example.com", log)
-	s.fwTCP = []PortRange{{15400, 15410}, {20000, 20010}}
-	s.fwUDP = []PortRange{{20500, 20505}}
+	s.fwTCP = []PortRange{{Start: 15400, End: 15410}, {Start: 20000, End: 20010}}
+	s.fwUDP = []PortRange{{Start: 20500, End: 20505}}
 	s.audit = newAuditLog(auditPath)
 
 	h := s.controlRoutes()

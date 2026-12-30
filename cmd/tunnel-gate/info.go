@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"sort"
 	"strconv"
@@ -605,10 +606,14 @@ func parseRangeListFlag(spec string) ([]PortRange, error) {
 func formatPortRanges(rs []PortRange) []string {
 	out := make([]string, 0, len(rs))
 	for _, r := range rs {
-		if r.Start == r.End {
-			out = append(out, strconv.Itoa(r.Start))
+		p := strconv.Itoa(r.Start)
+		if r.Start != r.End {
+			p = fmt.Sprintf("%d-%d", r.Start, r.End)
+		}
+		if r.BindIP != "" {
+			out = append(out, net.JoinHostPort(r.BindIP, p))
 		} else {
-			out = append(out, fmt.Sprintf("%d-%d", r.Start, r.End))
+			out = append(out, p)
 		}
 	}
 	return out
@@ -620,6 +625,9 @@ func mergeRanges(in []PortRange) []PortRange {
 	}
 	rs := append([]PortRange(nil), in...)
 	sort.Slice(rs, func(i, j int) bool {
+		if rs[i].BindIP != rs[j].BindIP {
+			return rs[i].BindIP < rs[j].BindIP
+		}
 		if rs[i].Start != rs[j].Start {
 			return rs[i].Start < rs[j].Start
 		}
@@ -628,7 +636,7 @@ func mergeRanges(in []PortRange) []PortRange {
 	out := []PortRange{rs[0]}
 	for _, cur := range rs[1:] {
 		last := &out[len(out)-1]
-		if cur.Start <= last.End+1 {
+		if cur.BindIP == last.BindIP && cur.Start <= last.End+1 {
 			if cur.End > last.End {
 				last.End = cur.End
 			}
@@ -650,6 +658,9 @@ func subtractRanges(pool, used []PortRange) []PortRange {
 		cur := pr.Start
 		for _, ur := range u {
 			if ur.End < cur {
+				continue
+			}
+			if ur.BindIP != "" && pr.BindIP != "" && ur.BindIP != pr.BindIP {
 				continue
 			}
 			if ur.Start > pr.End {

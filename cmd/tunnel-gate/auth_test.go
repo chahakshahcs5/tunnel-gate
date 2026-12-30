@@ -25,7 +25,7 @@ func TestSQLiteAuthMigrationRBACAndQuotas(t *testing.T) {
 			Name:       "legacy-app",
 			SecretHash: hashSecret("legacy-secret"),
 			Domains:    []string{"legacy.example.org"},
-			TCPPorts:   []PortRange{{15400, 15400}},
+			TCPPorts:   []PortRange{{Start: 15400, End: 15400}},
 			CreatedAt:  1000,
 			UpdatedAt:  1000,
 		}},
@@ -44,8 +44,8 @@ func TestSQLiteAuthMigrationRBACAndQuotas(t *testing.T) {
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	s := newServer("127.0.0.1:0", "127.0.0.1:0", appsJSON, "break-glass-tok", "tunnelgate.example.com", log)
 	s.defaultDomain = "trytunnelgate.example.com"
-	s.fwTCP = []PortRange{{10000, 10050}}
-	s.fwUDP = []PortRange{{10000, 10050}}
+	s.fwTCP = []PortRange{{Start: 10000, End: 10050}}
+	s.fwUDP = []PortRange{{Start: 10000, End: 10050}}
 	s.audit = newAuditLog("")
 	if err := s.attachDB(db, appsJSON, false); err != nil {
 		t.Fatal(err)
