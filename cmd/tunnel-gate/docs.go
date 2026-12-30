@@ -35,11 +35,16 @@ func (s *Server) handleLLMsTxt(w http.ResponseWriter, _ *http.Request) {
 	tcpEx, tcpExRange := examplePortAndRange(s.fwTCP, 20000)
 	_, udpExRange := examplePortAndRange(s.fwUDP, 20500)
 
+	defaultDom := s.defaultDomain
+	if defaultDom == "" {
+		defaultDom = "none"
+	}
 	doc := fmt.Sprintf(`# tunnel-gate
 
 Multi-domain, multi-app reverse tunnel gateway (WebSocket + yamux behind Caddy).
 Expose local HTTP/HTTPS/WebSocket apps, raw TCP services, and UDP ports without opening home router ports.
 
+- Default app domain: %s
 - Base URL: https://%s
 - Tunnel endpoint: wss://%s/connect
 - OpenAPI spec: https://%s/openapi.json
@@ -98,7 +103,9 @@ Expose local HTTP/HTTPS/WebSocket apps, raw TCP services, and UDP ports without 
 - GET /api/me/config    -> tunnel-client.json template (secret redacted)
 - GET /api/me/events    -> own recent audit/error events (?limit=50)
 - PATCH /api/me/domains -> update own domains (only if admin set allowSelfDomains: true)
-- DELETE /api/me        -> unregister yourself (deletes app, drops session, frees domains/ports)
+- POST /api/me/ports                -> auto-assign 1 random non-standardized port (free quota: default 3 total; explicit "port" is admin/allowSpecificPorts only)
+- DELETE /api/me/ports/{proto}/{port} -> release an assigned port back to the shared pool
+- DELETE /api/me                      -> unregister yourself (deletes app, drops session, frees domains/ports)
 
 ### Admin (Bearer <admin-token>)
 - GET /api/info                     -> gateway info, firewall pool, used/free/suggested ports, warnings
@@ -120,7 +127,7 @@ Expose local HTTP/HTTPS/WebSocket apps, raw TCP services, and UDP ports without 
 - **502 (malformed HTTP status code):** Your target replied raw non-HTTP bytes to an HTTPS request; use a raw TCP port instead or run an HTTP server.
 - **TCP/UDP port timeout despite tunnel-gate listening:** The port is outside the OS firewall or cloud NSG/security group. Check warnings in /api/info.
 - **409 overlap / conflict:** Another app already owns that domain or port range. Pick from freeTcpPorts / freeUdpPorts in /api/info.
-`, panel, panel, panel, version, fwTCP, fwUDP, tcpEx, panel, tcpExRange, udpExRange, tcpEx, tcpEx)
+`, defaultDom, panel, panel, panel, version, fwTCP, fwUDP, tcpEx, panel, tcpExRange, udpExRange, tcpEx, tcpEx)
 
 	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
@@ -390,6 +397,16 @@ func (s *Server) handleOpenAPI(w http.ResponseWriter, _ *http.Request) {
 				"summary":   "Caller own recent audit and error events",
 				"security":  appSec,
 				"responses": map[string]any{"200": okResp("App events", "#/components/schemas/AuditResponse"), "401": errResp("Unauthorized")},
+			}},
+			"/api/me/ports": map[string]any{"post": map[string]any{
+				"summary":   "Auto-assign 1 random non-standardized port (explicit port requires allowSpecificPorts)",
+				"security":  appSec,
+				"responses": map[string]any{"201": map[string]any{"description": "Allocated port"}, "400": errResp("Invalid request"), "401": errResp("Unauthorized"), "403": errResp("Quota reached or disabled"), "409": errResp("Conflict or pool exhausted")},
+			}},
+			"/api/me/ports/{proto}/{port}": map[string]any{"delete": map[string]any{
+				"summary":   "Release an assigned port back to the shared pool",
+				"security":  appSec,
+				"responses": map[string]any{"200": okResp("Released", "#/components/schemas/OKResponse"), "401": errResp("Unauthorized"), "404": errResp("Not assigned")},
 			}},
 			"/api/me/domains": map[string]any{"patch": map[string]any{
 				"summary":     "Update caller domains (requires allowSelfDomains)",

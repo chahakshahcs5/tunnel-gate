@@ -60,10 +60,11 @@ type App struct {
 	TCPPorts         []PortRange `json:"tcpPorts,omitempty"`
 	UDPPorts         []PortRange `json:"udpPorts,omitempty"`
 	Disabled         bool        `json:"disabled,omitempty"`
-	AllowSelfDomains bool        `json:"allowSelfDomains,omitempty"`
-	AllowSelfPorts   bool        `json:"allowSelfPorts,omitempty"`
-	MaxSelfPorts     int         `json:"maxSelfPorts,omitempty"`
-	CreatedAt        int64       `json:"createdAt"`
+	AllowSelfDomains   bool        `json:"allowSelfDomains,omitempty"`
+	AllowSelfPorts     bool        `json:"allowSelfPorts,omitempty"`
+	AllowSpecificPorts bool        `json:"allowSpecificPorts,omitempty"`
+	MaxSelfPorts       int         `json:"maxSelfPorts,omitempty"`
+	CreatedAt          int64       `json:"createdAt"`
 	UpdatedAt        int64       `json:"updatedAt"`
 }
 
@@ -105,9 +106,10 @@ type Server struct {
 	addr         string
 	httpAddr     string
 	dataPath     string
-	adminToken   string
-	reservedHost string
-	fwTCP        []PortRange
+	adminToken    string
+	reservedHost  string
+	defaultDomain string
+	fwTCP         []PortRange
 	fwUDP        []PortRange
 	startedAt    int64
 	audit        *auditLog
@@ -132,8 +134,9 @@ func main() {
 	dataPath := flag.String("data", "/var/lib/tunnel-gate/apps.json", "JSON store path")
 	adminTokenFile := flag.String("admin-token-file", "/etc/tunnel-gate/admin_token", "admin bearer token file")
 	reservedHost := flag.String("panel-host", "tunnel.example.com", "host served directly by tunnel-gate")
-	fwTCPSpec := flag.String("firewall-tcp-ports", "", "comma-separated pre-opened public TCP port ranges (e.g. 15400-16499,20000-20499)")
-	fwUDPSpec := flag.String("firewall-udp-ports", "", "comma-separated pre-opened public UDP port ranges (e.g. 20500-20999)")
+	defaultDomain := flag.String("default-domain", "", "default wildcard domain for auto-assigned app subdomains (e.g. trytunnelgate.example.com)")
+	fwTCPSpec := flag.String("firewall-tcp-ports", "", "comma-separated pre-opened public TCP port ranges (e.g. 10000-32767)")
+	fwUDPSpec := flag.String("firewall-udp-ports", "", "comma-separated pre-opened public UDP port ranges (e.g. 10000-32767)")
 	auditPath := flag.String("audit-log", "", "JSONL audit log path (defaults to audit.jsonl beside -data)")
 	flag.Parse()
 
@@ -158,6 +161,7 @@ func main() {
 		resolvedAudit = filepath.Join(filepath.Dir(*dataPath), "audit.jsonl")
 	}
 	s := newServer(*addr, *httpAddr, *dataPath, adminTok, *reservedHost, log)
+	s.defaultDomain = normalizeHost(*defaultDomain)
 	s.fwTCP = mergeRanges(fwTCP)
 	s.fwUDP = mergeRanges(fwUDP)
 	s.audit = newAuditLog(resolvedAudit)
@@ -323,6 +327,8 @@ func (s *Server) controlRoutes() http.Handler {
 	mux.HandleFunc("GET /api/me/events", s.requireApp(s.handleMeEvents))
 	mux.HandleFunc("PATCH /api/me", s.requireApp(s.handleMePatch))
 	mux.HandleFunc("PATCH /api/me/domains", s.requireApp(s.handleMeDomains))
+	mux.HandleFunc("POST /api/me/ports", s.requireApp(s.handleMeAllocatePort))
+	mux.HandleFunc("DELETE /api/me/ports/{proto}/{port}", s.requireApp(s.handleMeReleasePort))
 	mux.HandleFunc("DELETE /api/me", s.requireApp(s.handleMeDelete))
 
 	mux.HandleFunc("GET /api/info", s.requireAdmin(s.handleInfo))
@@ -508,7 +514,7 @@ func (s *Server) validateHello(app App, h transport.ClientHello) (domains []stri
 	for _, rt := range h.HTTP {
 		for _, raw := range rt.Domains {
 			d := normalizeHost(raw)
-			if d == "" || d == s.reservedHost {
+			if d == "" || isBlockedGatewayHost(d, s.reservedHost) {
 				return nil, nil, nil, fmt.Errorf("domain %q is not permitted", raw)
 			}
 			if !domainListAllows(app.Domains, d) {
@@ -701,6 +707,11 @@ func (s *Server) handleTLSAsk(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte("ok\n"))
 		return
 	}
+	if s.defaultDomain != "" && domainListAllows([]string{s.defaultDomain, "*." + s.defaultDomain}, host) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok\n"))
+		return
+	}
 	if s.domainRegistered(host) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok\n"))
@@ -733,14 +744,17 @@ func (s *Server) authApp(appID, secret string) (App, error) {
 }
 
 type appInput struct {
-	Name             string   `json:"name"`
-	Domains          []string `json:"domains"`
-	TCPPorts         []string `json:"tcpPorts"`
-	UDPPorts         []string `json:"udpPorts"`
-	Disabled         *bool    `json:"disabled"`
-	AllowSelfDomains *bool    `json:"allowSelfDomains"`
-	AllowSelfPorts   *bool    `json:"allowSelfPorts"`
-	MaxSelfPorts     *int     `json:"maxSelfPorts"`
+	Name               string   `json:"name"`
+	Domains            []string `json:"domains"`
+	TCPPorts           []string `json:"tcpPorts"`
+	UDPPorts           []string `json:"udpPorts"`
+	AllocateTCP        int      `json:"allocateTcp"`
+	AllocateUDP        int      `json:"allocateUdp"`
+	Disabled           *bool    `json:"disabled"`
+	AllowSelfDomains   *bool    `json:"allowSelfDomains"`
+	AllowSelfPorts     *bool    `json:"allowSelfPorts"`
+	AllowSpecificPorts *bool    `json:"allowSpecificPorts"`
+	MaxSelfPorts       *int     `json:"maxSelfPorts"`
 }
 
 type appView struct {
@@ -783,12 +797,16 @@ func (s *Server) handleCreateApp(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]any{"error": err.Error()})
 		return
 	}
-	name := strings.TrimSpace(in.Name)
-	if name == "" {
-		writeJSON(w, 400, map[string]any{"error": "name is required"})
+	name, err := sanitizeAppName(in.Name)
+	if err != nil {
+		writeJSON(w, 400, map[string]any{"error": err.Error()})
 		return
 	}
-	domains, err := normalizeDomains(in.Domains, s.reservedHost)
+	rawDomains := in.Domains
+	if len(rawDomains) == 0 && s.defaultDomain != "" {
+		rawDomains = []string{name + "." + s.defaultDomain}
+	}
+	domains, err := normalizeDomains(rawDomains, s.reservedHost)
 	if err != nil {
 		writeJSON(w, 400, map[string]any{"error": err.Error()})
 		return
@@ -803,6 +821,10 @@ func (s *Server) handleCreateApp(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]any{"error": "udpPorts: " + err.Error()})
 		return
 	}
+	if in.AllocateTCP < 0 || in.AllocateTCP > 50 || in.AllocateUDP < 0 || in.AllocateUDP > 50 {
+		writeJSON(w, 400, map[string]any{"error": "allocateTcp and allocateUdp must be between 0 and 50"})
+		return
+	}
 	id, err := randomHex(8)
 	if err != nil {
 		writeJSON(w, 500, map[string]any{"error": err.Error()})
@@ -815,6 +837,35 @@ func (s *Server) handleCreateApp(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.mu.Lock()
+	for _, existing := range s.apps {
+		if strings.EqualFold(existing.Name, name) {
+			s.mu.Unlock()
+			writeJSON(w, 409, map[string]any{"error": fmt.Sprintf("app name %q is already taken", name)})
+			return
+		}
+	}
+	for i := 0; i < in.AllocateTCP; i++ {
+		used := append(s.usedPortsLocked("tcp"), tcpPorts...)
+		p, aerr := allocateRandomFreePort(s.fwTCP, used, true)
+		if aerr != nil {
+			s.mu.Unlock()
+			writeJSON(w, 409, map[string]any{"error": "allocateTcp: " + aerr.Error()})
+			return
+		}
+		tcpPorts = append(tcpPorts, PortRange{Start: p, End: p})
+	}
+	for i := 0; i < in.AllocateUDP; i++ {
+		used := append(s.usedPortsLocked("udp"), udpPorts...)
+		p, aerr := allocateRandomFreePort(s.fwUDP, used, true)
+		if aerr != nil {
+			s.mu.Unlock()
+			writeJSON(w, 409, map[string]any{"error": "allocateUdp: " + aerr.Error()})
+			return
+		}
+		udpPorts = append(udpPorts, PortRange{Start: p, End: p})
+	}
+	tcpPorts = mergeRanges(tcpPorts)
+	udpPorts = mergeRanges(udpPorts)
 	if err := s.checkConflictsLocked("", domains, tcpPorts, udpPorts); err != nil {
 		s.mu.Unlock()
 		writeJSON(w, 409, map[string]any{"error": err.Error()})
@@ -826,17 +877,18 @@ func (s *Server) handleCreateApp(w http.ResponseWriter, r *http.Request) {
 		maxSelf = *in.MaxSelfPorts
 	}
 	app := App{
-		ID:               id,
-		Name:             name,
-		SecretHash:       hashSecret(secret),
-		Domains:          domains,
-		TCPPorts:         tcpPorts,
-		UDPPorts:         udpPorts,
-		AllowSelfDomains: in.AllowSelfDomains != nil && *in.AllowSelfDomains,
-		AllowSelfPorts:   in.AllowSelfPorts != nil && *in.AllowSelfPorts,
-		MaxSelfPorts:     maxSelf,
-		CreatedAt:        ts,
-		UpdatedAt:        ts,
+		ID:                 id,
+		Name:               name,
+		SecretHash:         hashSecret(secret),
+		Domains:            domains,
+		TCPPorts:           tcpPorts,
+		UDPPorts:           udpPorts,
+		AllowSelfDomains:   in.AllowSelfDomains != nil && *in.AllowSelfDomains,
+		AllowSelfPorts:     in.AllowSelfPorts != nil && *in.AllowSelfPorts,
+		AllowSpecificPorts: in.AllowSpecificPorts != nil && *in.AllowSpecificPorts,
+		MaxSelfPorts:       maxSelf,
+		CreatedAt:          ts,
+		UpdatedAt:          ts,
 	}
 	s.apps[app.ID] = app
 	err = s.saveLocked()
@@ -882,7 +934,20 @@ func (s *Server) handleUpdateApp(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if strings.TrimSpace(in.Name) != "" {
-		app.Name = strings.TrimSpace(in.Name)
+		cleanName, nerr := sanitizeAppName(in.Name)
+		if nerr != nil {
+			s.mu.Unlock()
+			writeJSON(w, 400, map[string]any{"error": nerr.Error()})
+			return
+		}
+		for oid, other := range s.apps {
+			if oid != id && strings.EqualFold(other.Name, cleanName) {
+				s.mu.Unlock()
+				writeJSON(w, 409, map[string]any{"error": fmt.Sprintf("app name %q is already taken", cleanName)})
+				return
+			}
+		}
+		app.Name = cleanName
 	}
 	if in.Domains != nil {
 		domains, err := normalizeDomains(in.Domains, s.reservedHost)
@@ -920,6 +985,9 @@ func (s *Server) handleUpdateApp(w http.ResponseWriter, r *http.Request) {
 	}
 	if in.AllowSelfPorts != nil {
 		app.AllowSelfPorts = *in.AllowSelfPorts
+	}
+	if in.AllowSpecificPorts != nil {
+		app.AllowSpecificPorts = *in.AllowSpecificPorts
 	}
 	if in.MaxSelfPorts != nil {
 		if *in.MaxSelfPorts < 0 {
@@ -1125,8 +1193,8 @@ func normalizeDomains(raw []string, reservedHost string) ([]string, error) {
 		if d == "" {
 			continue
 		}
-		if d == reservedHost {
-			return nil, fmt.Errorf("domain %q is reserved for tunnel-gate", d)
+		if isBlockedGatewayHost(d, reservedHost) {
+			return nil, fmt.Errorf("domain %q (and its subdomains) are reserved for tunnel-gate", d)
 		}
 		bare := strings.TrimPrefix(d, "*.")
 		if !strings.Contains(bare, ".") || strings.ContainsAny(bare, " /*\\@:") {

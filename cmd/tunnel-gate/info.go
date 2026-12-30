@@ -140,6 +140,7 @@ func (s *Server) handleInfo(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"version":          version,
 		"panelHost":        s.reservedHost,
+		"defaultDomain":    s.defaultDomain,
 		"connectUrl":       "wss://" + s.reservedHost + "/connect",
 		"uptimeSec":        max(0, now-s.startedAt),
 		"appsTotal":        nApps,
@@ -205,6 +206,7 @@ func (s *Server) handleMe(w http.ResponseWriter, _ *http.Request, app App) {
 		"online":           as != nil,
 		"session":          sv,
 		"panelHost":        s.reservedHost,
+		"defaultDomain":    s.defaultDomain,
 		"connectUrl":       "wss://" + s.reservedHost + "/connect",
 		"firewallTcpPorts": formatPortRanges(s.fwTCP),
 		"firewallUdpPorts": formatPortRanges(s.fwUDP),
@@ -296,6 +298,17 @@ func (s *Server) handleMePatch(w http.ResponseWriter, r *http.Request, app App) 
 			})
 			return
 		}
+		if !cur.AllowSpecificPorts {
+			for _, r := range tcpPorts {
+				for p := r.Start; p <= r.End; p++ {
+					if isReservedPublicPort(p) {
+						s.mu.Unlock()
+						writeJSON(w, http.StatusForbidden, map[string]any{"error": fmt.Sprintf("tcp port %d is reserved/standardized; use POST /api/me/ports for auto-assignment", p)})
+						return
+					}
+				}
+			}
+		}
 		cur.TCPPorts = mergeRanges(tcpPorts)
 	}
 	if in.UDPPorts != nil {
@@ -317,6 +330,17 @@ func (s *Server) handleMePatch(w http.ResponseWriter, r *http.Request, app App) 
 					strings.Join(formatPortRanges(outside), ","), strings.Join(formatPortRanges(s.fwUDP), ",")),
 			})
 			return
+		}
+		if !cur.AllowSpecificPorts {
+			for _, r := range udpPorts {
+				for p := r.Start; p <= r.End; p++ {
+					if isReservedPublicPort(p) {
+						s.mu.Unlock()
+						writeJSON(w, http.StatusForbidden, map[string]any{"error": fmt.Sprintf("udp port %d is reserved/standardized; use POST /api/me/ports for auto-assignment", p)})
+						return
+					}
+				}
+			}
 		}
 		cur.UDPPorts = mergeRanges(udpPorts)
 	}
@@ -360,7 +384,7 @@ func effectiveMaxSelfPorts(app App) int {
 	if app.MaxSelfPorts > 0 {
 		return app.MaxSelfPorts
 	}
-	return 16
+	return defaultFreeMaxPorts
 }
 
 func countPorts(rs []PortRange) int {
