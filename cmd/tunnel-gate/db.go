@@ -17,7 +17,7 @@ import (
 const (
 	defaultUserMaxApps          = 3
 	defaultUserMaxPorts         = 3
-	defaultUserMaxCustomDomains = 2
+	defaultUserMaxCustomDomains = 1
 	maxSQLiteAuditRows          = 5000
 )
 
@@ -49,6 +49,8 @@ type InviteView struct {
 	Label     string `json:"label,omitempty"`
 	MaxUses   int    `json:"maxUses"`
 	Uses      int    `json:"uses"`
+	MaxApps   *int   `json:"maxApps,omitempty"`
+	MaxPorts  *int   `json:"maxPorts,omitempty"`
 	ExpiresAt int64  `json:"expiresAt"`
 	CreatedBy string `json:"createdBy,omitempty"`
 	CreatedAt int64  `json:"createdAt"`
@@ -94,7 +96,7 @@ func initSchema(db *sql.DB) error {
 			role TEXT NOT NULL DEFAULT 'user',
 			max_apps INTEGER NOT NULL DEFAULT 3,
 			max_ports INTEGER NOT NULL DEFAULT 3,
-			max_custom_domains INTEGER NOT NULL DEFAULT 2,
+			max_custom_domains INTEGER NOT NULL DEFAULT 1,
 			disabled INTEGER NOT NULL DEFAULT 0,
 			created_at INTEGER NOT NULL,
 			updated_at INTEGER NOT NULL
@@ -124,6 +126,8 @@ func initSchema(db *sql.DB) error {
 			label TEXT NOT NULL DEFAULT '',
 			max_uses INTEGER NOT NULL DEFAULT 1,
 			uses INTEGER NOT NULL DEFAULT 0,
+			max_apps INTEGER,
+			max_ports INTEGER,
 			expires_at INTEGER NOT NULL DEFAULT 0,
 			created_by TEXT NOT NULL DEFAULT '',
 			created_at INTEGER NOT NULL
@@ -169,6 +173,8 @@ func initSchema(db *sql.DB) error {
 		`ALTER TABLE apps ADD COLUMN tls_routes_json TEXT NOT NULL DEFAULT '[]'`,
 		`ALTER TABLE apps ADD COLUMN access_json TEXT NOT NULL DEFAULT '{}'`,
 		`ALTER TABLE apps ADD COLUMN ephemeral INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE invites ADD COLUMN max_apps INTEGER`,
+		`ALTER TABLE invites ADD COLUMN max_ports INTEGER`,
 	} {
 		if _, err := db.Exec(stmt); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 			return err

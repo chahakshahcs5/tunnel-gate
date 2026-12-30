@@ -52,6 +52,15 @@ Expose local HTTP/HTTPS/WebSocket apps, raw TCP services, and UDP ports without 
 - Configured firewall TCP pool: %s
 - Configured firewall UDP pool: %s
 
+## Recommended Defaults (in order)
+
+1. **HTTP / HTTPS / WebSockets on :443 first (zero random ports).** Unlimited apps share port 443 via Host header and TLS SNI.
+2. **TLS SNI + ALPN on :443 before raw TCP.** Prefer ` + "`tlsRoutes`" + ` with ` + "`passthrough`" + ` when end-to-end encryption is required (gateway never sees plaintext), or ` + "`terminate`" + ` for trusted Caddy Let's Encrypt certs. Use ` + "`tunnel-client connect`" + ` for legacy plaintext clients (SSH, Postgres <17, MySQL).
+3. **Raw TCP / UDP ports only as a last resort** (when direct TLS or a local wrapper isn't possible). Always auto-lease from the shared non-standardized pool via ` + "`POST /api/me/ports`" + ` or ` + "`allocateTcp`" + `/` + "`allocateUdp`" + `.
+4. **Protect non-public endpoints** with per-tunnel ` + "`access`" + ` (IP allowlist / Basic Auth / token), and mark temporary demos ` + "`ephemeral: true`" + ` (or use ` + "`tunnel-client share`" + `).
+5. **Dual-stack IPv6 + IPv4 for custom domains.** Add **both ` + "`A`" + ` and ` + "`AAAA`" + `** DNS-only records; never go IPv6-only if IPv4-only networks need to connect. (Per-app dedicated secondary IPv6s on native :22/:5432 are an advanced manual option — up to 32/VNIC on OCI Free Tier; /80 requires a tenancy limit increase.)
+6. **Least-privilege auth.** Keep ` + "`admin_token`" + ` off client machines and agent prompts — use ` + "`tg_pat_...`" + ` personal tokens or app-scoped ` + "`/api/me`" + `.
+
 ## Key Rules
 
 1. **Websites / APIs / WebSockets (HTTP/HTTPS):**
@@ -99,9 +108,13 @@ flowchart LR
 
 ## Client Setup (3 Steps)
 
-1. Register once (admin) — substitute free ranges from GET /api/info:
+1. Register a zero-port HTTPS/TLS tunnel first (omit tcpPorts/udpPorts unless a raw port is strictly required):
    POST https://%s/api/apps
-   Body: {"name":"my-app","domains":["my-app.example.com"],"tcpPorts":["%s"],"udpPorts":["%s"]}
+   Body: {"name":"my-app"}
+   - Auto-assigns https://<owner>-<service>.<defaultDomain> (single-level wildcard DNS, RFC 1035 <= 63 chars, so multiple users can each create e.g. "api" without colliding).
+   - Break-glass admin tokens (no user account) or admins passing explicit domains keep the exact requested name.
+   - Add custom domains (DNS-only A + AAAA records), tlsRoutes on :443, or access gate as needed.
+   - Only add "allocateTcp":1 (or admin-only explicit "tcpPorts":["%s"],"udpPorts":["%s"]) if the client cannot use :443.
    Response includes app, secret (shown once), clientConfig, and warnings (if any port is outside the firewall pool).
 
 2. Save clientConfig to tunnel-client.json and run:
@@ -448,6 +461,8 @@ func (s *Server) handleOpenAPI(w http.ResponseWriter, _ *http.Request) {
 						"label":     map[string]any{"type": "string"},
 						"maxUses":   map[string]any{"type": "integer"},
 						"uses":      map[string]any{"type": "integer"},
+						"maxApps":   map[string]any{"type": "integer", "description": "Optional per-invite tunnels/services quota granted on signup (omitted = gateway default)"},
+						"maxPorts":  map[string]any{"type": "integer", "description": "Optional per-invite raw TCP/UDP port quota granted on signup (0 = HTTPS/TLS only; omitted = gateway default)"},
 						"expiresAt": map[string]any{"type": "integer"},
 						"createdBy": map[string]any{"type": "string"},
 						"createdAt": map[string]any{"type": "integer"},
@@ -458,6 +473,8 @@ func (s *Server) handleOpenAPI(w http.ResponseWriter, _ *http.Request) {
 					"properties": map[string]any{
 						"label":       map[string]any{"type": "string"},
 						"maxUses":     map[string]any{"type": "integer", "minimum": 1, "maximum": 1000, "default": 1},
+						"maxApps":     map[string]any{"type": "integer", "minimum": 0, "maximum": 1000, "description": "Optional tunnels/services quota override granted on signup"},
+						"maxPorts":    map[string]any{"type": "integer", "minimum": 0, "maximum": 10000, "description": "Optional raw TCP/UDP port quota override granted on signup (0 = HTTPS/TLS only)"},
 						"expiresDays": map[string]any{"type": "integer", "minimum": 0, "description": "0 means never expires"},
 					},
 				},
@@ -469,8 +486,29 @@ func (s *Server) handleOpenAPI(w http.ResponseWriter, _ *http.Request) {
 					},
 				},
 				"InviteListResponse": map[string]any{
-					"type":       "object",
-					"properties": map[string]any{"invites": map[string]any{"type": "array", "items": map[string]any{"$ref": "#/components/schemas/Invite"}}},
+					"type": "object",
+					"properties": map[string]any{
+						"invites": map[string]any{"type": "array", "items": map[string]any{"$ref": "#/components/schemas/Invite"}},
+						"total":   map[string]any{"type": "integer"},
+						"limit":   map[string]any{"type": "integer"},
+						"offset":  map[string]any{"type": "integer"},
+						"counts": map[string]any{
+							"type": "object",
+							"properties": map[string]any{
+								"all":     map[string]any{"type": "integer"},
+								"active":  map[string]any{"type": "integer"},
+								"used":    map[string]any{"type": "integer"},
+								"expired": map[string]any{"type": "integer"},
+							},
+						},
+					},
+				},
+				"PurgeInvitesResponse": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"ok":      map[string]any{"type": "boolean"},
+						"deleted": map[string]any{"type": "integer"},
+					},
 				},
 				"GatewaySettings": map[string]any{
 					"type": "object",
@@ -826,9 +864,15 @@ func (s *Server) handleOpenAPI(w http.ResponseWriter, _ *http.Request) {
 			},
 			"/api/admin/invites": map[string]any{
 				"get": map[string]any{
-					"tags":      []string{"admin"},
-					"summary":   "List invite codes (metadata only)",
-					"security":  adminSec,
+					"tags":     []string{"admin"},
+					"summary":  "List invite codes with search, status filter, counts, and pagination (metadata only)",
+					"security": adminSec,
+					"parameters": []any{
+						queryParam("q", "string", "Search label, id, or creator"),
+						queryParam("status", "string", "active, used, or expired"),
+						queryParam("limit", "integer", "Page size (default 50, max 500)"),
+						queryParam("offset", "integer", "Pagination offset (default 0)"),
+					},
 					"responses": map[string]any{"200": okResp("Invite list", "#/components/schemas/InviteListResponse"), "401": errResp("Unauthorized"), "403": errResp("Admin role required")},
 				},
 				"post": map[string]any{
@@ -837,6 +881,13 @@ func (s *Server) handleOpenAPI(w http.ResponseWriter, _ *http.Request) {
 					"security":    adminSec,
 					"requestBody": reqBody("#/components/schemas/InviteCreateInput", false),
 					"responses":   map[string]any{"201": okResp("Created invite code (shown once)", "#/components/schemas/InviteCreatedResponse"), "401": errResp("Unauthorized"), "403": errResp("Admin role required or missing CSRF header")},
+				},
+				"delete": map[string]any{
+					"tags":       []string{"admin"},
+					"summary":    "Bulk-delete used-up and expired invite codes (requires ?stale=true)",
+					"security":   adminSec,
+					"parameters": []any{queryParam("stale", "boolean", "Must be true to delete stale invites")},
+					"responses":  map[string]any{"200": okResp("Purged stale invites", "#/components/schemas/PurgeInvitesResponse"), "400": errResp("Missing ?stale=true"), "401": errResp("Unauthorized"), "403": errResp("Admin role required or missing CSRF header")},
 				},
 			},
 			"/api/admin/invites/{id}": map[string]any{"delete": map[string]any{

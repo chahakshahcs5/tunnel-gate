@@ -144,6 +144,76 @@ func TestSQLiteAuthMigrationRBACAndQuotas(t *testing.T) {
 		t.Fatalf("expected 403 on exhausted invite, got %d", r.Code)
 	}
 
+	// Invite filtering, pagination, counts, and stale purge.
+	r = do("POST", "/api/admin/invites", `{"label":"team-beta","maxUses":5,"maxApps":2,"maxPorts":0}`, csrf, adminCookie)
+	if r.Code != 201 {
+		t.Fatalf("create beta invite failed: %d %s", r.Code, r.Body.String())
+	}
+	var betaInv struct {
+		Code   string     `json:"code"`
+		Invite InviteView `json:"invite"`
+	}
+	_ = json.Unmarshal(r.Body.Bytes(), &betaInv)
+	if betaInv.Invite.MaxApps == nil || *betaInv.Invite.MaxApps != 2 || betaInv.Invite.MaxPorts == nil || *betaInv.Invite.MaxPorts != 0 {
+		t.Fatalf("expected beta invite maxApps=2 maxPorts=0, got %+v", betaInv.Invite)
+	}
+	r = do("GET", "/api/admin/invites?limit=1&offset=0", "", csrf, adminCookie)
+	if r.Code != 200 {
+		t.Fatalf("list invites failed: %d %s", r.Code, r.Body.String())
+	}
+	var invList struct {
+		Invites []InviteView   `json:"invites"`
+		Total   int            `json:"total"`
+		Counts  map[string]int `json:"counts"`
+	}
+	if err := json.Unmarshal(r.Body.Bytes(), &invList); err != nil {
+		t.Fatalf("parse invites: %v", err)
+	}
+	if len(invList.Invites) != 1 || invList.Total != 2 || invList.Counts["active"] != 1 || invList.Counts["used"] != 1 {
+		t.Fatalf("unexpected invite list/counts: %+v", invList)
+	}
+	r = do("GET", "/api/admin/invites?status=active&q=beta", "", csrf, adminCookie)
+	if r.Code != 200 || !strings.Contains(r.Body.String(), "team-beta") || strings.Contains(r.Body.String(), `"alice"`) || !strings.Contains(r.Body.String(), `"maxPorts":0`) {
+		t.Fatalf("filtered invites unexpected: %d %s", r.Code, r.Body.String())
+	}
+	// Sign up with the 2-service / 0-port invite -> user inherits maxApps=2, maxPorts=0 (HTTPS/TLS only).
+	r = do("POST", "/api/auth/signup", `{"username":"carol","password":"password123","inviteCode":"`+betaInv.Code+`"}`, csrf, nil)
+	if r.Code != 201 {
+		t.Fatalf("carol signup failed: %d %s", r.Code, r.Body.String())
+	}
+	var carolResp struct {
+		User User `json:"user"`
+	}
+	_ = json.Unmarshal(r.Body.Bytes(), &carolResp)
+	if carolResp.User.MaxApps != 2 || carolResp.User.MaxPorts != 0 {
+		t.Fatalf("expected carol to inherit maxApps=2 maxPorts=0, got %d/%d", carolResp.User.MaxApps, carolResp.User.MaxPorts)
+	}
+	var carolCookie *http.Cookie
+	for _, c := range r.Result().Cookies() {
+		if c.Name == sessionCookieName {
+			carolCookie = c
+		}
+	}
+	if r := do("POST", "/api/apps", `{"name":"carol-tcp","allocateTcp":1}`, csrf, carolCookie); r.Code != 403 {
+		t.Fatalf("expected 403 for 0-port carol allocating tcp, got %d %s", r.Code, r.Body.String())
+	}
+	// Two different users can both create a service named "api" and get unique <owner>-api.<defaultDomain> hostnames.
+	r = do("POST", "/api/apps", `{"name":"api"}`, csrf, aliceCookie)
+	if r.Code != 201 || !strings.Contains(r.Body.String(), `"alice-api.trytunnelgate.example.com"`) {
+		t.Fatalf("expected alice-api domain, got %d %s", r.Code, r.Body.String())
+	}
+	r = do("POST", "/api/apps", `{"name":"api"}`, csrf, carolCookie)
+	if r.Code != 201 || !strings.Contains(r.Body.String(), `"carol-api.trytunnelgate.example.com"`) {
+		t.Fatalf("expected carol-api domain, got %d %s", r.Code, r.Body.String())
+	}
+	if r := do("DELETE", "/api/admin/invites", "", csrf, adminCookie); r.Code != 400 {
+		t.Fatalf("expected 400 on purge without stale=true, got %d", r.Code)
+	}
+	r = do("DELETE", "/api/admin/invites?stale=true", "", csrf, adminCookie)
+	if r.Code != 200 || !strings.Contains(r.Body.String(), `"deleted":1`) {
+		t.Fatalf("expected stale purge deleted=1, got %d %s", r.Code, r.Body.String())
+	}
+
 	// Alice cannot access admin endpoints or legacy-app.
 	if r := do("GET", "/api/admin/users", "", csrf, aliceCookie); r.Code != 403 {
 		t.Fatalf("expected 403 for alice on /api/admin/users, got %d", r.Code)

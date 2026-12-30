@@ -10,11 +10,23 @@ interface AuditResponse {
   actions?: string[]
 }
 
+interface InvitesResponse {
+  invites: InviteRecord[]
+  total?: number
+  counts?: { all: number; active: number; used: number; expired: number }
+}
+
 export function AdminView({ currentUserId }: { currentUserId?: string }) {
   const [info, setInfo] = useState<GatewayInfo | null>(null)
   const [users, setUsers] = useState<User[]>([])
   const [apps, setApps] = useState<TunnelApp[]>([])
   const [invites, setInvites] = useState<InviteRecord[]>([])
+  const [inviteTotal, setInviteTotal] = useState(0)
+  const [inviteCounts, setInviteCounts] = useState({ all: 0, active: 0, used: 0, expired: 0 })
+  const [inviteQuery, setInviteQuery] = useState('')
+  const [inviteStatus, setInviteStatus] = useState<'' | 'active' | 'used' | 'expired'>('')
+  const [inviteLimit, setInviteLimit] = useState(10)
+  const [invitePage, setInvitePage] = useState(0)
   const [settings, setSettings] = useState<GatewaySettings | null>(null)
 
   const [events, setEvents] = useState<AuditEvent[]>([])
@@ -30,6 +42,8 @@ export function AdminView({ currentUserId }: { currentUserId?: string }) {
 
   const [inviteLabel, setInviteLabel] = useState('')
   const [inviteUses, setInviteUses] = useState(1)
+  const [inviteMaxApps, setInviteMaxApps] = useState('')
+  const [inviteMaxPorts, setInviteMaxPorts] = useState('')
   const [inviteExpiresDays, setInviteExpiresDays] = useState(0)
   const [newInviteCode, setNewInviteCode] = useState('')
   const [copied, setCopied] = useState(false)
@@ -38,6 +52,7 @@ export function AdminView({ currentUserId }: { currentUserId?: string }) {
     | null
     | { kind: 'suspendAdmin'; user: User }
     | { kind: 'deleteInvite'; invite: InviteRecord }
+    | { kind: 'purgeInvites'; count: number }
   >(null)
   const [confirmBusy, setConfirmBusy] = useState(false)
 
@@ -56,22 +71,32 @@ export function AdminView({ currentUserId }: { currentUserId?: string }) {
     if (ev.actions && ev.actions.length > 0) setAuditActions(ev.actions)
   }, [auditAction, auditActor, auditApp, auditLimit, auditPage, auditQuery, auditSort])
 
+  const loadInvites = useCallback(async () => {
+    const params = new URLSearchParams()
+    params.set('limit', String(inviteLimit))
+    params.set('offset', String(invitePage * inviteLimit))
+    if (inviteQuery.trim()) params.set('q', inviteQuery.trim())
+    if (inviteStatus) params.set('status', inviteStatus)
+    const r = await api<InvitesResponse>(`/api/admin/invites?${params.toString()}`)
+    setInvites(r.invites || [])
+    setInviteTotal(r.total ?? (r.invites || []).length)
+    if (r.counts) setInviteCounts(r.counts)
+  }, [inviteLimit, invitePage, inviteQuery, inviteStatus])
+
   async function loadAll() {
     setError('')
     try {
-      const [i, u, ap, inv, st] = await Promise.all([
+      const [i, u, ap, st] = await Promise.all([
         api<GatewayInfo>('/api/info'),
         api<{ users: User[] }>('/api/admin/users'),
         api<{ apps: TunnelApp[] }>('/api/apps'),
-        api<{ invites: InviteRecord[] }>('/api/admin/invites'),
         api<{ settings: GatewaySettings }>('/api/admin/settings'),
       ])
       setInfo(i)
       setUsers(u.users || [])
       setApps((ap.apps || []).sort((a, b) => a.name.localeCompare(b.name)))
-      setInvites(inv.invites || [])
       setSettings(st.settings)
-      await loadAudit()
+      await Promise.all([loadInvites(), loadAudit()])
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load admin data')
     }
@@ -88,6 +113,13 @@ export function AdminView({ currentUserId }: { currentUserId?: string }) {
     }, 180)
     return () => clearTimeout(t)
   }, [loadAudit])
+
+  useEffect(() => {
+    const t = setTimeout(() => {
+      void loadInvites().catch(err => setError(err instanceof Error ? err.message : 'Invite query failed'))
+    }, 180)
+    return () => clearTimeout(t)
+  }, [loadInvites])
 
   function toggleSort(col: 'time' | 'action' | 'actor' | 'app') {
     if (col === 'time') {
@@ -134,19 +166,39 @@ export function AdminView({ currentUserId }: { currentUserId?: string }) {
   async function createInvite(e: FormEvent) {
     e.preventDefault()
     try {
+      const payload: Record<string, unknown> = {
+        label: inviteLabel.trim(),
+        maxUses: Math.max(1, Math.min(1000, inviteUses)),
+        expiresDays: inviteExpiresDays,
+      }
+      if (inviteMaxApps.trim() !== '') {
+        const parsedApps = Number(inviteMaxApps)
+        if (!Number.isFinite(parsedApps) || parsedApps < 0 || parsedApps > 1000) {
+          setError('Max services must be between 0 and 1000')
+          return
+        }
+        payload.maxApps = Math.floor(parsedApps)
+      }
+      if (inviteMaxPorts.trim() !== '') {
+        const parsed = Number(inviteMaxPorts)
+        if (!Number.isFinite(parsed) || parsed < 0 || parsed > 10000) {
+          setError('Max raw ports must be between 0 and 10000')
+          return
+        }
+        payload.maxPorts = Math.floor(parsed)
+      }
       const r = await api<{ code: string }>('/api/admin/invites', {
         method: 'POST',
-        body: JSON.stringify({
-          label: inviteLabel.trim(),
-          maxUses: Math.max(1, Math.min(1000, inviteUses)),
-          expiresDays: inviteExpiresDays,
-        }),
+        body: JSON.stringify(payload),
       })
       setNewInviteCode(r.code)
       setInviteLabel('')
       setInviteUses(1)
+      setInviteMaxApps('')
+      setInviteMaxPorts('')
       setInviteExpiresDays(0)
-      await loadAll()
+      setInvitePage(0)
+      await Promise.all([loadInvites(), loadAudit()])
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Invite creation failed')
     }
@@ -175,7 +227,7 @@ export function AdminView({ currentUserId }: { currentUserId?: string }) {
     }
     return { label: 'Active', cls: 'bg-emerald-50 text-emerald-700 border border-emerald-200', bar: 'bg-emerald-600' }
   }
-  const activeInviteCount = invites.filter(inv => getInviteStatus(inv).label === 'Active').length
+  const staleInviteCount = inviteCounts.used + inviteCounts.expired
 
   return (
     <div className="space-y-6">
@@ -224,9 +276,9 @@ export function AdminView({ currentUserId }: { currentUserId?: string }) {
               />
               Allow open signup (no invite required)
             </label>
-            <div>Default max apps: <span className="font-mono text-slate-900 font-semibold">{settings.defaultMaxApps}</span></div>
-            <div>Default max ports: <span className="font-mono text-slate-900 font-semibold">{settings.defaultMaxPorts}</span></div>
-            <div>Default max custom domains: <span className="font-mono text-slate-900 font-semibold">{settings.defaultMaxCustomDomains}</span></div>
+            <div>Default tunnels (services): <span className="font-mono text-slate-900 font-semibold">{settings.defaultMaxApps}</span></div>
+            <div>Default raw TCP/UDP ports: <span className="font-mono text-slate-900 font-semibold">{settings.defaultMaxPorts}</span></div>
+            <div>Default custom domains: <span className="font-mono text-slate-900 font-semibold">{settings.defaultMaxCustomDomains}</span></div>
           </div>
         </div>
       )}
@@ -246,7 +298,7 @@ export function AdminView({ currentUserId }: { currentUserId?: string }) {
                     {u.disabled && <span className="px-1.5 py-0.5 rounded text-[10px] bg-red-50 text-red-700 border border-red-200">disabled</span>}
                   </div>
                   <div className="text-slate-500 font-mono">
-                    apps {u.appsUsed ?? 0}/{u.maxApps} · ports {u.portsUsed ?? 0}/{u.maxPorts} · custom {u.maxCustomDomains}
+                    tunnels {u.appsUsed ?? 0}/{u.maxApps} · raw ports {u.portsUsed ?? 0}/{u.maxPorts} · custom domains {u.maxCustomDomains}
                   </div>
                 </div>
                 {currentUserId && u.id === currentUserId ? (
@@ -285,14 +337,25 @@ export function AdminView({ currentUserId }: { currentUserId?: string }) {
                 Single-use or multi-use codes for private signup
               </p>
             </div>
-            <span className="text-[11px] font-mono px-2 py-0.5 rounded-full bg-slate-100 border border-slate-200 text-slate-600 whitespace-nowrap">
-              {activeInviteCount} active / {invites.length}
-            </span>
+            <div className="flex items-center gap-2 shrink-0">
+              {staleInviteCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setPendingConfirm({ kind: 'purgeInvites', count: staleInviteCount })}
+                  className="text-[11px] font-medium px-2 py-0.5 rounded-full border border-red-200 bg-red-50 text-red-700 hover:bg-red-100 cursor-pointer whitespace-nowrap"
+                >
+                  Clean up {staleInviteCount} stale
+                </button>
+              )}
+              <span className="text-[11px] font-mono px-2 py-0.5 rounded-full bg-slate-100 border border-slate-200 text-slate-600 whitespace-nowrap">
+                {inviteCounts.active} active / {inviteCounts.all}
+              </span>
+            </div>
           </div>
 
           <form onSubmit={createInvite} className="rounded-xl bg-slate-50 border border-slate-200 p-3 space-y-2.5">
             <div className="grid sm:grid-cols-12 gap-2.5 items-end">
-              <label className="sm:col-span-5 block space-y-1">
+              <label className="sm:col-span-6 block space-y-1">
                 <span className="block text-[11px] font-medium text-slate-600">Label</span>
                 <input
                   value={inviteLabel}
@@ -301,7 +364,7 @@ export function AdminView({ currentUserId }: { currentUserId?: string }) {
                   className="w-full rounded-lg bg-white border border-slate-300 px-3 py-1.5 text-xs text-slate-900 placeholder-slate-400 focus:outline-none focus:border-emerald-600"
                 />
               </label>
-              <label className="sm:col-span-2 block space-y-1">
+              <label className="sm:col-span-3 block space-y-1">
                 <span className="block text-[11px] font-medium text-slate-600">Max uses</span>
                 <input
                   type="number"
@@ -326,9 +389,37 @@ export function AdminView({ currentUserId }: { currentUserId?: string }) {
                   <option value={90}>90 days</option>
                 </select>
               </label>
+            </div>
+            <div className="grid sm:grid-cols-12 gap-2.5 items-end">
+              <label className="sm:col-span-4 block space-y-1">
+                <span className="block text-[11px] font-medium text-slate-600">Max services (tunnels)</span>
+                <input
+                  type="number"
+                  min={0}
+                  max={1000}
+                  value={inviteMaxApps}
+                  onChange={e => setInviteMaxApps(e.target.value)}
+                  placeholder={`Default (${settings?.defaultMaxApps ?? 3})`}
+                  title="How many tunnels/services a user can create"
+                  className="w-full rounded-lg bg-white border border-slate-300 px-2.5 py-1.5 text-xs font-mono text-slate-900 placeholder-slate-400 focus:outline-none focus:border-emerald-600"
+                />
+              </label>
+              <label className="sm:col-span-5 block space-y-1">
+                <span className="block text-[11px] font-medium text-slate-600">Max raw TCP/UDP ports</span>
+                <input
+                  type="number"
+                  min={0}
+                  max={10000}
+                  value={inviteMaxPorts}
+                  onChange={e => setInviteMaxPorts(e.target.value)}
+                  placeholder={`Default (${settings?.defaultMaxPorts ?? 3}) · 0 = TLS only`}
+                  title="Leave blank for gateway default, or set 0 for HTTPS/TLS-only"
+                  className="w-full rounded-lg bg-white border border-slate-300 px-2.5 py-1.5 text-xs font-mono text-slate-900 placeholder-slate-400 focus:outline-none focus:border-emerald-600"
+                />
+              </label>
               <button
                 type="submit"
-                className="sm:col-span-2 h-[30px] inline-flex items-center justify-center gap-1 px-3 text-xs font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white cursor-pointer whitespace-nowrap"
+                className="sm:col-span-3 h-[30px] inline-flex items-center justify-center gap-1 px-3 text-xs font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white cursor-pointer whitespace-nowrap"
               >
                 <Plus className="w-3.5 h-3.5" /> Create
               </button>
@@ -368,10 +459,57 @@ export function AdminView({ currentUserId }: { currentUserId?: string }) {
             </div>
           )}
 
-          <div className="space-y-2 text-xs max-h-72 overflow-y-auto pr-0.5">
+          <div className="space-y-2">
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <div className="relative flex-1 min-w-[160px]">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  value={inviteQuery}
+                  onChange={e => { setInviteQuery(e.target.value); setInvitePage(0) }}
+                  placeholder="Search label, id, or creator..."
+                  className="w-full rounded-lg bg-white border border-slate-300 pl-8 pr-2.5 py-1.5 text-xs text-slate-900 placeholder-slate-400 focus:outline-none focus:border-emerald-600"
+                />
+              </div>
+              <select
+                value={inviteLimit}
+                onChange={e => { setInviteLimit(Number(e.target.value)); setInvitePage(0) }}
+                aria-label="Invites per page"
+                className="rounded-lg bg-white border border-slate-300 px-2 py-1.5 text-xs font-mono text-slate-900"
+              >
+                <option value={10}>10 / pg</option>
+                <option value={25}>25 / pg</option>
+                <option value={50}>50 / pg</option>
+              </select>
+            </div>
+            <div className="flex flex-wrap gap-1.5 text-[11px]">
+              {([
+                ['', `All (${inviteCounts.all})`],
+                ['active', `Active (${inviteCounts.active})`],
+                ['used', `Used up (${inviteCounts.used})`],
+                ['expired', `Expired (${inviteCounts.expired})`],
+              ] as const).map(([val, label]) => (
+                <button
+                  key={val || 'all'}
+                  type="button"
+                  onClick={() => { setInviteStatus(val); setInvitePage(0) }}
+                  className={`px-2.5 py-1 rounded-full border font-medium cursor-pointer transition-colors ${
+                    inviteStatus === val
+                      ? 'bg-emerald-600 text-white border-emerald-600'
+                      : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="space-y-2 text-xs max-h-80 overflow-y-auto pr-0.5">
             {invites.length === 0 ? (
               <div className="rounded-xl border border-dashed border-slate-300 px-4 py-6 text-center text-slate-500">
-                No invite codes yet. Create one above to share private signup access.
+                {inviteCounts.all === 0
+                  ? 'No invite codes yet. Create one above to share private signup access.'
+                  : 'No invite codes match your current search or filter.'}
               </div>
             ) : invites.map(inv => {
               const status = getInviteStatus(inv)
@@ -386,6 +524,22 @@ export function AdminView({ currentUserId }: { currentUserId?: string }) {
                         </span>
                         <span className={`px-1.5 py-0.5 rounded-full text-[10px] font-semibold ${status.cls}`}>
                           {status.label}
+                        </span>
+                        <span className={`px-1.5 py-0.5 rounded-full text-[10px] font-mono font-medium bg-slate-100 text-slate-600 border border-slate-200`}>
+                          {inv.maxApps === undefined
+                            ? `${settings?.defaultMaxApps ?? 3} services (def)`
+                            : `${inv.maxApps} service${inv.maxApps === 1 ? '' : 's'}`}
+                        </span>
+                        <span className={`px-1.5 py-0.5 rounded-full text-[10px] font-mono font-medium ${
+                          inv.maxPorts === 0
+                            ? 'bg-sky-50 text-sky-700 border border-sky-200'
+                            : 'bg-slate-100 text-slate-600 border border-slate-200'
+                        }`}>
+                          {inv.maxPorts === undefined
+                            ? `${settings?.defaultMaxPorts ?? 3} raw ports (def)`
+                            : inv.maxPorts === 0
+                              ? '0 raw ports (TLS only)'
+                              : `${inv.maxPorts} raw port${inv.maxPorts === 1 ? '' : 's'}`}
                         </span>
                       </div>
                       <div className="font-mono text-[10px] text-slate-400">
@@ -422,6 +576,35 @@ export function AdminView({ currentUserId }: { currentUserId?: string }) {
               )
             })}
           </div>
+
+          {inviteTotal > 0 && (
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-slate-200 text-xs text-slate-600">
+              <div>
+                Showing <span className="font-mono font-medium text-slate-900">{invites.length}</span> of{' '}
+                <span className="font-mono font-medium text-slate-900">{inviteTotal}</span>
+                {' · '}Page <span className="font-mono font-medium text-slate-900">{invitePage + 1}</span>/
+                <span className="font-mono font-medium text-slate-900">{Math.max(1, Math.ceil(inviteTotal / inviteLimit))}</span>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={invitePage <= 0}
+                  onClick={() => setInvitePage(p => Math.max(0, p - 1))}
+                  className="px-2.5 py-1 rounded-lg border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 disabled:opacity-40 cursor-pointer"
+                >
+                  ← Prev
+                </button>
+                <button
+                  type="button"
+                  disabled={(invitePage + 1) * inviteLimit >= inviteTotal}
+                  onClick={() => setInvitePage(p => p + 1)}
+                  className="px-2.5 py-1 rounded-lg border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 disabled:opacity-40 cursor-pointer"
+                >
+                  Next →
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       </div>
 
@@ -617,8 +800,26 @@ export function AdminView({ currentUserId }: { currentUserId?: string }) {
           onConfirm={() => {
             setConfirmBusy(true)
             void api(`/api/admin/invites/${pendingConfirm.invite.id}`, { method: 'DELETE' })
-              .then(() => { setPendingConfirm(null); return loadAll() })
+              .then(() => { setPendingConfirm(null); return Promise.all([loadInvites(), loadAudit()]) })
               .catch(err => { setError(err instanceof Error ? err.message : 'Delete failed'); setPendingConfirm(null) })
+              .finally(() => setConfirmBusy(false))
+          }}
+        />
+      )}
+
+      {pendingConfirm?.kind === 'purgeInvites' && (
+        <ConfirmModal
+          title={`Clean up ${pendingConfirm.count} used/expired invite(s)?`}
+          description="Permanently deletes all exhausted and expired invite codes. Active invites will not be touched."
+          confirmLabel="Clean up stale"
+          tone="danger"
+          busy={confirmBusy}
+          onCancel={() => setPendingConfirm(null)}
+          onConfirm={() => {
+            setConfirmBusy(true)
+            void api('/api/admin/invites?stale=true', { method: 'DELETE' })
+              .then(() => { setPendingConfirm(null); setInvitePage(0); return Promise.all([loadInvites(), loadAudit()]) })
+              .catch(err => { setError(err instanceof Error ? err.message : 'Cleanup failed'); setPendingConfirm(null) })
               .finally(() => setConfirmBusy(false))
           }}
         />

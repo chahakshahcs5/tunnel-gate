@@ -5,6 +5,7 @@ import type { TunnelApp } from '../types'
 
 interface Props {
   defaultDomain: string
+  username?: string
   isAdmin: boolean
   onClose: () => void
   onCreated: () => void
@@ -17,7 +18,7 @@ interface CreatedResult {
   warnings?: string[]
 }
 
-export function CreateTunnelModal({ defaultDomain, isAdmin, onClose, onCreated }: Props) {
+export function CreateTunnelModal({ defaultDomain, username, isAdmin, onClose, onCreated }: Props) {
   const [name, setName] = useState('')
   const [targetPort, setTargetPort] = useState('8080')
   const [customDomains, setCustomDomains] = useState('')
@@ -30,8 +31,13 @@ export function CreateTunnelModal({ defaultDomain, isAdmin, onClose, onCreated }
   const [result, setResult] = useState<CreatedResult | null>(null)
   const [copied, setCopied] = useState('')
 
-  const slug = sanitizeNamePreview(name)
-  const autoHost = slug && defaultDomain ? `${slug}.${defaultDomain}` : ''
+  const ownerSlug = username ? sanitizeNamePreview(username).slice(0, 24).replace(/-+$/, '') : ''
+  const rawSlug = sanitizeNamePreview(name)
+  const svcSlug = ownerSlug && rawSlug.startsWith(`${ownerSlug}-`) ? rawSlug.slice(ownerSlug.length + 1) : rawSlug
+  const fullSlug = ownerSlug && (!isAdmin || !customDomains.trim()) && svcSlug
+    ? `${ownerSlug}-${svcSlug}`.slice(0, 63).replace(/-+$/, '')
+    : rawSlug
+  const autoHost = fullSlug && defaultDomain ? `${fullSlug}.${defaultDomain}` : ''
 
   function copy(label: string, text: string) {
     void navigator.clipboard.writeText(text)
@@ -107,19 +113,23 @@ export function CreateTunnelModal({ defaultDomain, isAdmin, onClose, onCreated }
         {!result ? (
           <form onSubmit={submit} className="p-5 space-y-4">
             <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1.5">Unique tunnel name</label>
+              <label className="block text-xs font-medium text-slate-700 mb-1.5">Service name</label>
               <input
                 required
                 value={name}
                 onChange={e => setName(e.target.value)}
-                placeholder="my-cool-app"
+                placeholder="my-api"
                 className="w-full rounded-lg bg-white border border-slate-300 px-3 py-2 text-sm text-slate-900 placeholder-slate-400 focus:outline-none focus:border-emerald-600 focus:ring-2 focus:ring-emerald-600/15"
               />
-              {autoHost && (
+              {autoHost ? (
                 <div className="text-xs text-emerald-700 mt-1.5 font-mono">
                   URL: https://{autoHost}
                 </div>
-              )}
+              ) : ownerSlug && defaultDomain ? (
+                <div className="text-[11px] text-slate-500 mt-1">
+                  Auto URL pattern: <code className="text-slate-700">{ownerSlug}-&lt;service&gt;.{defaultDomain}</code> (unique per user, wildcard-TLS safe)
+                </div>
+              ) : null}
             </div>
 
             <div className="grid sm:grid-cols-2 gap-3">
@@ -194,7 +204,7 @@ export function CreateTunnelModal({ defaultDomain, isAdmin, onClose, onCreated }
             )}
 
             <p className="text-xs text-slate-500">
-              Non-admin accounts receive random non-standardized ports from the shared pool. You can also add zero-port TLS routes on <code className="text-slate-700">:443</code> after creating the tunnel.
+              Prefer HTTPS or zero-port TLS routes on <code className="text-slate-700">:443</code> before allocating raw TCP/UDP ports. For custom domains, add DNS-only <code className="text-slate-700">A</code> and <code className="text-slate-700">AAAA</code> records (dual-stack).
             </p>
 
             {error && (

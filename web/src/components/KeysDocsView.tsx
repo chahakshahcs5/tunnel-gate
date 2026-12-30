@@ -136,24 +136,24 @@ export function KeysDocsView({ panelHost, defaultDomain, version }: { panelHost:
             </a>
           </div>
         </div>
-        <pre className="rounded-xl bg-slate-900 border border-slate-800 p-4 text-xs font-mono text-slate-100 overflow-x-auto">{`# Create a tunnel using your personal API token
+        <pre className="rounded-xl bg-slate-900 border border-slate-800 p-4 text-xs font-mono text-slate-100 overflow-x-auto">{`# 1. Recommended: zero-port HTTPS/TLS tunnel (add A + AAAA for custom domains)
 curl -sS -X POST ${base}/api/apps \\
   -H "Authorization: Bearer tg_pat_..." \\
   -H "Content-Type: application/json" \\
-  -d '{"name":"my-app","allocateTcp":1}'
+  -d '{"name":"my-app"}'
 
-# Auto-assign another non-standard port later
+# 2. Quick ephemeral HTTPS demo (auto-deletes on Ctrl+C)
+tunnel-client share 3000 --server ${base} --token tg_pat_...
+
+# 3. Prefer port 443 TLS SNI+ALPN over raw ports (passthrough = E2E encrypted)
+ssh -o ProxyCommand="tunnel-client connect --host ssh-app.${appDom} --alpn tg-tcp" user@ssh-app.${appDom}
+
+# 4. Last resort only: auto-assign a non-standard raw TCP/UDP port
 curl -sS -X POST ${base}/api/me/ports \\
   -H "X-Tunnel-App: <app-id>" \\
   -H "Authorization: Bearer <app-secret>" \\
   -H "Content-Type: application/json" \\
-  -d '{"protocol":"tcp"}'
-
-# Quick ephemeral HTTPS tunnel (auto-deletes on Ctrl+C)
-tunnel-client share 3000 --server ${base} --token tg_pat_...
-
-# Wrap SSH or Postgres <17 over port 443 (zero random port)
-ssh -o ProxyCommand="tunnel-client connect --host ssh-app.${appDom} --alpn tg-tcp" user@ssh-app.${appDom}`}</pre>
+  -d '{"protocol":"tcp"}'`}</pre>
       </div>
 
       {revokeTarget && (

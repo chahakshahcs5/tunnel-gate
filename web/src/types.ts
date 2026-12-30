@@ -122,6 +122,8 @@ export interface InviteRecord {
   label?: string
   maxUses: number
   uses: number
+  maxApps?: number
+  maxPorts?: number
   expiresAt: number
   createdBy?: string
   createdAt: number

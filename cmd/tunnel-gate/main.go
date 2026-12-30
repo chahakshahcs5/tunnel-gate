@@ -422,6 +422,7 @@ func (s *Server) controlRoutes() http.Handler {
 	mux.HandleFunc("DELETE /api/admin/users/{id}", s.requireAdminCaller(s.handleAdminDeleteUser))
 	mux.HandleFunc("GET /api/admin/invites", s.requireAdminCaller(s.handleAdminListInvites))
 	mux.HandleFunc("POST /api/admin/invites", s.requireAdminCaller(s.handleAdminCreateInvite))
+	mux.HandleFunc("DELETE /api/admin/invites", s.requireAdminCaller(s.handleAdminPurgeInvites))
 	mux.HandleFunc("DELETE /api/admin/invites/{id}", s.requireAdminCaller(s.handleAdminDeleteInvite))
 	mux.HandleFunc("GET /api/admin/settings", s.requireAdminCaller(s.handleAdminGetSettings))
 	mux.HandleFunc("PATCH /api/admin/settings", s.requireAdminCaller(s.handleAdminUpdateSettings))
@@ -957,7 +958,13 @@ func (s *Server) handleCreateApp(w http.ResponseWriter, r *http.Request, c calle
 		suf, _ := randomHex(3)
 		rawName = "quick-" + suf
 	}
-	name, err := sanitizeAppName(rawName)
+	var name string
+	var err error
+	if c.User != nil && (!c.IsAdmin || len(in.Domains) == 0) {
+		name, err = buildNamespacedServiceName(c.User.Username, rawName)
+	} else {
+		name, err = sanitizeAppName(rawName)
+	}
 	if err != nil {
 		writeJSON(w, 400, map[string]any{"error": err.Error()})
 		return

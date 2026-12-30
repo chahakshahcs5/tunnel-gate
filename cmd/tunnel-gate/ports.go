@@ -36,12 +36,16 @@ var reservedServicePorts = map[int]bool{
 var nonLabelCharRe = regexp.MustCompile(`[^a-z0-9-]+`)
 var multiDashRe = regexp.MustCompile(`-+`)
 
-func sanitizeAppName(raw string) (string, error) {
+func sanitizeSlug(raw string) string {
 	s := strings.ToLower(strings.TrimSpace(raw))
 	s = strings.NewReplacer(" ", "-", "_", "-", ".", "-").Replace(s)
 	s = nonLabelCharRe.ReplaceAllString(s, "")
 	s = multiDashRe.ReplaceAllString(s, "-")
-	s = strings.Trim(s, "-")
+	return strings.Trim(s, "-")
+}
+
+func sanitizeAppName(raw string) (string, error) {
+	s := sanitizeSlug(raw)
 	if len(s) < 3 || len(s) > 40 {
 		return "", fmt.Errorf("name must be 3-40 DNS-safe characters (got %q)", s)
 	}
@@ -49,6 +53,41 @@ func sanitizeAppName(raw string) (string, error) {
 		return "", fmt.Errorf("name %q is reserved", s)
 	}
 	return s, nil
+}
+
+// buildNamespacedServiceName applies the single-level wildcard-safe naming
+// convention "<owner>-<service>" (RFC 1035 <= 63 chars), avoiding double
+// prefixing when raw already begins with "<owner>-".
+func buildNamespacedServiceName(ownerUsername, raw string) (string, error) {
+	owner := sanitizeSlug(ownerUsername)
+	if owner == "" {
+		return sanitizeAppName(raw)
+	}
+	if len(owner) > 24 {
+		owner = strings.TrimRight(owner[:24], "-")
+	}
+	svc := sanitizeSlug(raw)
+	if svc == "" {
+		return "", errors.New("service name must contain alphanumeric characters")
+	}
+	if strings.HasPrefix(svc, owner+"-") {
+		svc = strings.TrimPrefix(svc, owner+"-")
+	}
+	if len(svc) < 2 {
+		return "", fmt.Errorf("service name must be at least 2 DNS-safe characters (got %q)", svc)
+	}
+	maxSvc := 63 - len(owner) - 1
+	if maxSvc > 40 {
+		maxSvc = 40
+	}
+	if len(svc) > maxSvc {
+		svc = strings.TrimRight(svc[:maxSvc], "-")
+	}
+	full := owner + "-" + svc
+	if reservedAppNames[full] {
+		return "", fmt.Errorf("name %q is reserved", full)
+	}
+	return full, nil
 }
 
 func isReservedPublicPort(p int) bool {

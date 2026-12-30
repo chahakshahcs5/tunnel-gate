@@ -402,17 +402,20 @@ func (s *Server) handleAuthSignup(w http.ResponseWriter, r *http.Request) {
 	}
 	settings := s.loadSettings()
 	var consumedInviteID string
-	if !settings.AllowSignup {
-		code := strings.TrimSpace(in.InviteCode)
+	userMaxApps := settings.DefaultMaxApps
+	userMaxPorts := settings.DefaultMaxPorts
+	code := strings.TrimSpace(in.InviteCode)
+	if !settings.AllowSignup || code != "" {
 		if code == "" {
 			writeJSON(w, http.StatusForbidden, map[string]any{"error": "invite code required"})
 			return
 		}
 		var invID string
 		var maxUses, uses int
+		var maxApps, maxPorts sql.NullInt64
 		var exp int64
-		err := s.db.QueryRow(`SELECT id, max_uses, uses, expires_at FROM invites WHERE code_hash = ?`, hashSecret(code)).
-			Scan(&invID, &maxUses, &uses, &exp)
+		err := s.db.QueryRow(`SELECT id, max_uses, uses, max_apps, max_ports, expires_at FROM invites WHERE code_hash = ?`, hashSecret(code)).
+			Scan(&invID, &maxUses, &uses, &maxApps, &maxPorts, &exp)
 		if err != nil {
 			writeJSON(w, http.StatusForbidden, map[string]any{"error": "invalid invite code"})
 			return
@@ -422,6 +425,12 @@ func (s *Server) handleAuthSignup(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		consumedInviteID = invID
+		if maxApps.Valid && maxApps.Int64 >= 0 {
+			userMaxApps = int(maxApps.Int64)
+		}
+		if maxPorts.Valid && maxPorts.Int64 >= 0 {
+			userMaxPorts = int(maxPorts.Int64)
+		}
 	}
 	username := strings.ToLower(strings.TrimSpace(in.Username))
 	if !usernameRe.MatchString(username) {
@@ -448,8 +457,8 @@ func (s *Server) handleAuthSignup(w http.ResponseWriter, r *http.Request) {
 		Email:            strings.TrimSpace(in.Email),
 		PasswordHash:     string(hash),
 		Role:             "user",
-		MaxApps:          settings.DefaultMaxApps,
-		MaxPorts:         settings.DefaultMaxPorts,
+		MaxApps:          userMaxApps,
+		MaxPorts:         userMaxPorts,
 		MaxCustomDomains: settings.DefaultMaxCustomDomains,
 	}
 	if err := s.createUser(u); err != nil {
@@ -779,12 +788,72 @@ func (s *Server) handleAdminDeleteUser(w http.ResponseWriter, r *http.Request, c
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-func (s *Server) handleAdminListInvites(w http.ResponseWriter, _ *http.Request, _ caller) {
+func (s *Server) handleAdminListInvites(w http.ResponseWriter, r *http.Request, _ caller) {
+	emptyCounts := map[string]int{"all": 0, "active": 0, "used": 0, "expired": 0}
 	if s.db == nil {
-		writeJSON(w, http.StatusOK, map[string]any{"invites": []InviteView{}})
+		writeJSON(w, http.StatusOK, map[string]any{"invites": []InviteView{}, "total": 0, "limit": 50, "offset": 0, "counts": emptyCounts})
 		return
 	}
-	rows, err := s.db.Query(`SELECT id, label, max_uses, uses, expires_at, created_by, created_at FROM invites ORDER BY created_at DESC`)
+	now := time.Now().Unix()
+	qr := r.URL.Query()
+	search := strings.ToLower(strings.TrimSpace(qr.Get("q")))
+	status := strings.ToLower(strings.TrimSpace(qr.Get("status")))
+	limit := 50
+	if raw := qr.Get("limit"); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			limit = n
+		}
+	}
+	if limit > 500 {
+		limit = 500
+	}
+	offset := 0
+	if raw := qr.Get("offset"); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n >= 0 {
+			offset = n
+		}
+	}
+
+	var cAll, cActive, cUsed, cExpired int
+	if err := s.db.QueryRow(`SELECT
+		COUNT(*),
+		COALESCE(SUM(CASE WHEN (expires_at = 0 OR expires_at >= ?) AND (max_uses = 0 OR uses < max_uses) THEN 1 ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN (expires_at = 0 OR expires_at >= ?) AND max_uses > 0 AND uses >= max_uses THEN 1 ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN expires_at > 0 AND expires_at < ? THEN 1 ELSE 0 END), 0)
+		FROM invites`, now, now, now).Scan(&cAll, &cActive, &cUsed, &cExpired); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+
+	var conds []string
+	var args []any
+	if search != "" {
+		like := "%" + search + "%"
+		conds = append(conds, `(lower(label) LIKE ? OR lower(id) LIKE ? OR lower(created_by) LIKE ?)`)
+		args = append(args, like, like, like)
+	}
+	switch status {
+	case "active":
+		conds = append(conds, `(expires_at = 0 OR expires_at >= ?) AND (max_uses = 0 OR uses < max_uses)`)
+		args = append(args, now)
+	case "used":
+		conds = append(conds, `(expires_at = 0 OR expires_at >= ?) AND max_uses > 0 AND uses >= max_uses`)
+		args = append(args, now)
+	case "expired":
+		conds = append(conds, `expires_at > 0 AND expires_at < ?`)
+		args = append(args, now)
+	}
+	where := ""
+	if len(conds) > 0 {
+		where = " WHERE " + strings.Join(conds, " AND ")
+	}
+	var total int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM invites`+where, args...).Scan(&total); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	listArgs := append(append([]any{}, args...), limit, offset)
+	rows, err := s.db.Query(`SELECT id, label, max_uses, uses, max_apps, max_ports, expires_at, created_by, created_at FROM invites`+where+` ORDER BY created_at DESC LIMIT ? OFFSET ?`, listArgs...)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
@@ -793,26 +862,91 @@ func (s *Server) handleAdminListInvites(w http.ResponseWriter, _ *http.Request, 
 	out := make([]InviteView, 0)
 	for rows.Next() {
 		var inv InviteView
-		if serr := rows.Scan(&inv.ID, &inv.Label, &inv.MaxUses, &inv.Uses, &inv.ExpiresAt, &inv.CreatedBy, &inv.CreatedAt); serr == nil {
+		var maxApps, maxPorts sql.NullInt64
+		if serr := rows.Scan(&inv.ID, &inv.Label, &inv.MaxUses, &inv.Uses, &maxApps, &maxPorts, &inv.ExpiresAt, &inv.CreatedBy, &inv.CreatedAt); serr == nil {
+			if maxApps.Valid {
+				v := int(maxApps.Int64)
+				inv.MaxApps = &v
+			}
+			if maxPorts.Valid {
+				v := int(maxPorts.Int64)
+				inv.MaxPorts = &v
+			}
 			out = append(out, inv)
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"invites": out})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"invites": out,
+		"total":   total,
+		"limit":   limit,
+		"offset":  offset,
+		"counts": map[string]int{
+			"all":     cAll,
+			"active":  cActive,
+			"used":    cUsed,
+			"expired": cExpired,
+		},
+	})
+}
+
+func (s *Server) handleAdminPurgeInvites(w http.ResponseWriter, r *http.Request, c caller) {
+	if s.db == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "deleted": 0})
+		return
+	}
+	if r.URL.Query().Get("stale") != "true" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "pass ?stale=true to delete used-up and expired invites"})
+		return
+	}
+	now := time.Now().Unix()
+	res, err := s.db.Exec(`DELETE FROM invites WHERE (expires_at > 0 AND expires_at < ?) OR (max_uses > 0 AND uses >= max_uses)`, now)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	deleted, _ := res.RowsAffected()
+	s.audit.record(AuditEvent{Action: "invite.purge", Actor: c.Actor, Remote: clientIP(r), Detail: fmt.Sprintf("stale deleted=%d", deleted)})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "deleted": deleted})
 }
 
 func (s *Server) handleAdminCreateInvite(w http.ResponseWriter, r *http.Request, c caller) {
 	var in struct {
 		Label       string `json:"label"`
 		MaxUses     int    `json:"maxUses"`
+		MaxApps     *int   `json:"maxApps"`
+		MaxPorts    *int   `json:"maxPorts"`
 		ExpiresDays int    `json:"expiresDays"`
 	}
-	_ = json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&in)
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&in); err != nil && !errors.Is(err, io.EOF) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
 	maxUses := in.MaxUses
 	if maxUses <= 0 {
 		maxUses = 1
 	}
 	if maxUses > 1000 {
 		maxUses = 1000
+	}
+	var maxAppsVal, maxPortsVal any
+	var maxAppsPtr, maxPortsPtr *int
+	if in.MaxApps != nil {
+		if *in.MaxApps < 0 || *in.MaxApps > 1000 {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "maxApps must be between 0 and 1000"})
+			return
+		}
+		v := *in.MaxApps
+		maxAppsVal = v
+		maxAppsPtr = &v
+	}
+	if in.MaxPorts != nil {
+		if *in.MaxPorts < 0 || *in.MaxPorts > 10000 {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "maxPorts must be between 0 and 10000"})
+			return
+		}
+		v := *in.MaxPorts
+		maxPortsVal = v
+		maxPortsPtr = &v
 	}
 	var expiresAt int64
 	if in.ExpiresDays > 0 {
@@ -831,15 +965,22 @@ func (s *Server) handleAdminCreateInvite(w http.ResponseWriter, r *http.Request,
 	code := "tg_inv_" + codeRaw
 	now := time.Now().Unix()
 	label := strings.TrimSpace(in.Label)
-	if _, err := s.db.Exec(`INSERT INTO invites(id, code_hash, label, max_uses, uses, expires_at, created_by, created_at) VALUES(?, ?, ?, ?, 0, ?, ?, ?)`,
-		id, hashSecret(code), label, maxUses, expiresAt, c.Actor, now); err != nil {
+	if _, err := s.db.Exec(`INSERT INTO invites(id, code_hash, label, max_uses, uses, max_apps, max_ports, expires_at, created_by, created_at) VALUES(?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`,
+		id, hashSecret(code), label, maxUses, maxAppsVal, maxPortsVal, expiresAt, c.Actor, now); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
-	s.audit.record(AuditEvent{Action: "invite.create", Actor: c.Actor, Remote: clientIP(r), Detail: fmt.Sprintf("label=%s maxUses=%d", label, maxUses)})
+	detail := fmt.Sprintf("label=%s maxUses=%d", label, maxUses)
+	if maxAppsPtr != nil {
+		detail += fmt.Sprintf(" maxApps=%d", *maxAppsPtr)
+	}
+	if maxPortsPtr != nil {
+		detail += fmt.Sprintf(" maxPorts=%d", *maxPortsPtr)
+	}
+	s.audit.record(AuditEvent{Action: "invite.create", Actor: c.Actor, Remote: clientIP(r), Detail: detail})
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"code":   code,
-		"invite": InviteView{ID: id, Label: label, MaxUses: maxUses, Uses: 0, ExpiresAt: expiresAt, CreatedBy: c.Actor, CreatedAt: now},
+		"invite": InviteView{ID: id, Label: label, MaxUses: maxUses, Uses: 0, MaxApps: maxAppsPtr, MaxPorts: maxPortsPtr, ExpiresAt: expiresAt, CreatedBy: c.Actor, CreatedAt: now},
 	})
 }
 

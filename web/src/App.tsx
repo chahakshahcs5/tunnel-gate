@@ -294,6 +294,7 @@ export default function App() {
       {showCreate && (
         <CreateTunnelModal
           defaultDomain={auth.defaultDomain}
+          username={auth.user?.username}
           isAdmin={!!auth.isAdmin}
           onClose={() => setShowCreate(false)}
           onCreated={() => void loadData()}
