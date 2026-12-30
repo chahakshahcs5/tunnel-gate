@@ -157,4 +157,27 @@ func TestMultiDomainTLSAskAndEndToEndHTTPAndIsolation(t *testing.T) {
 	if rr.Code != 200 || rr.Body.String() != "hello-from:api.hello.com" {
 		t.Fatalf("proxy = %d %q", rr.Code, rr.Body.String())
 	}
+
+	meReq := httptest.NewRequest(http.MethodGet, "/api/me", nil)
+	meReq.Header.Set("X-Tunnel-App", helloID)
+	meReq.Header.Set("Authorization", "Bearer "+helloSecret)
+	meRec := httptest.NewRecorder()
+	s.controlRoutes().ServeHTTP(meRec, meReq)
+	if meRec.Code != 200 {
+		t.Fatalf("/api/me = %d %s", meRec.Code, meRec.Body.String())
+	}
+	var me struct {
+		Session sessionView `json:"session"`
+	}
+	if err := json.Unmarshal(meRec.Body.Bytes(), &me); err != nil {
+		t.Fatalf("parse /api/me: %v", err)
+	}
+	if me.Session.HTTPRequests != 1 || me.Session.BytesIn <= 0 || me.Session.BytesOut <= 0 {
+		t.Fatalf("expected non-zero http counters in /api/me, got reqs=%d bytesIn=%d bytesOut=%d",
+			me.Session.HTTPRequests, me.Session.BytesIn, me.Session.BytesOut)
+	}
+	if s.totalBytesIn.Load() != me.Session.BytesIn || s.totalBytesOut.Load() != me.Session.BytesOut {
+		t.Fatalf("server totals mismatch: in=%d/%d out=%d/%d",
+			s.totalBytesIn.Load(), me.Session.BytesIn, s.totalBytesOut.Load(), me.Session.BytesOut)
+	}
 }

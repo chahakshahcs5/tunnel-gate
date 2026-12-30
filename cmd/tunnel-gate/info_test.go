@@ -95,6 +95,42 @@ func TestDocsInfoSelfServiceRotateAndAuditIsolation(t *testing.T) {
 		}
 	}
 
+	// Verify /openapi.json covers auth, token, overview, app-port/events, admin paths, security schemes, and access/ephemeral fields.
+	specRec := do("GET", "/openapi.json", "", nil)
+	var spec struct {
+		Components struct {
+			SecuritySchemes map[string]any `json:"securitySchemes"`
+			Schemas         map[string]any `json:"schemas"`
+		} `json:"components"`
+		Paths map[string]any `json:"paths"`
+	}
+	if err := json.Unmarshal(specRec.Body.Bytes(), &spec); err != nil {
+		t.Fatalf("parse /openapi.json: %v", err)
+	}
+	for _, wantPath := range []string{
+		"/api/auth/me", "/api/auth/setup", "/api/auth/login", "/api/auth/logout", "/api/auth/signup",
+		"/api/overview", "/api/tokens", "/api/tokens/{id}",
+		"/api/apps/{id}/events", "/api/apps/{id}/ports", "/api/apps/{id}/ports/{proto}/{port}",
+		"/api/admin/users", "/api/admin/users/{id}", "/api/admin/invites", "/api/admin/invites/{id}", "/api/admin/settings",
+	} {
+		if _, ok := spec.Paths[wantPath]; !ok {
+			t.Fatalf("/openapi.json missing path %s", wantPath)
+		}
+	}
+	for _, wantScheme := range []string{"SessionCookie", "UserPAT", "AdminBearer", "AppSecret", "AppID"} {
+		if _, ok := spec.Components.SecuritySchemes[wantScheme]; !ok {
+			t.Fatalf("/openapi.json missing security scheme %s", wantScheme)
+		}
+	}
+	for _, wantSchema := range []string{"AccessInput", "AccessView", "AuthMeResponse", "UserWithUsage", "Invite", "GatewaySettings", "PortAllocateInput", "OverviewResponse"} {
+		if _, ok := spec.Components.Schemas[wantSchema]; !ok {
+			t.Fatalf("/openapi.json missing schema %s", wantSchema)
+		}
+	}
+	if !strings.Contains(specRec.Body.String(), `"ephemeral"`) {
+		t.Fatal("/openapi.json missing ephemeral field")
+	}
+
 	// /api/info requires admin and computes free/suggested ports + warnings.
 	if r := do("GET", "/api/info", "", nil); r.Code != http.StatusUnauthorized {
 		t.Fatalf("expected 401 on unauth /api/info, got %d", r.Code)

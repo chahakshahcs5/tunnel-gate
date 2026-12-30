@@ -16,7 +16,7 @@ export function TunnelDetail({ app, session, isAdmin, onBack, onChanged }: Props
   const [events, setEvents] = useState<AuditEvent[]>([])
   const [domainsText, setDomainsText] = useState((app.domains || []).join('\n'))
   const [tlsDomain, setTlsDomain] = useState((app.domains || [])[0] || '')
-  const [tlsALPN, setTlsALPN] = useState('postgresql')
+  const [tlsALPN, setTlsALPN] = useState('')
   const [tlsMode, setTlsMode] = useState<'terminate' | 'passthrough'>('terminate')
   const [ipAllowlist, setIpAllowlist] = useState(app.access?.ipAllowlist || '')
   const [basicUser, setBasicUser] = useState(app.access?.basicUser || '')
@@ -364,7 +364,7 @@ export function TunnelDetail({ app, session, isAdmin, onBack, onChanged }: Props
         <div>
           <h3 className="text-sm font-semibold text-slate-900">TLS Hostname Routes on Port 443 (Zero Random Ports)</h3>
           <p className="text-xs text-slate-500 mt-0.5">
-            Share port 443 across unlimited databases, SSH, and custom TCP services by SNI + ALPN. Use <code className="text-slate-800 bg-slate-100 px-1 rounded">postgresql</code> for Postgres 17 <code className="text-slate-800 bg-slate-100 px-1 rounded">sslnegotiation=direct</code>, or <code className="text-slate-800 bg-slate-100 px-1 rounded">tg-tcp</code> with <code className="text-slate-800 bg-slate-100 px-1 rounded">tunnel-client connect</code>.
+            Share port 443 across any TLS-capable service by SNI + ALPN — nothing is hardcoded except reserved HTTP/ACME ALPNs (<code className="text-slate-800 bg-slate-100 px-1 rounded">h2</code>, <code className="text-slate-800 bg-slate-100 px-1 rounded">h3</code>, <code className="text-slate-800 bg-slate-100 px-1 rounded">http/1.1</code>). Examples: <code className="text-slate-800 bg-slate-100 px-1 rounded">tg-tcp</code> (with <code className="text-slate-800 bg-slate-100 px-1 rounded">tunnel-client connect</code>), <code className="text-slate-800 bg-slate-100 px-1 rounded">postgresql</code>, <code className="text-slate-800 bg-slate-100 px-1 rounded">redis</code>, or any custom name.
           </p>
         </div>
 
@@ -376,11 +376,18 @@ export function TunnelDetail({ app, session, isAdmin, onBack, onChanged }: Props
             className="flex-1 min-w-[180px] rounded-lg bg-white border border-slate-300 px-3 py-1.5 font-mono text-slate-900"
           />
           <input
+            list="alpn-suggestions"
             value={tlsALPN}
             onChange={e => setTlsALPN(e.target.value)}
-            placeholder="postgresql | redis | tg-tcp"
-            className="w-44 rounded-lg bg-white border border-slate-300 px-3 py-1.5 font-mono text-slate-900"
+            placeholder="ALPN (e.g. tg-tcp, custom)"
+            className="w-52 rounded-lg bg-white border border-slate-300 px-3 py-1.5 font-mono text-slate-900"
           />
+          <datalist id="alpn-suggestions">
+            <option value="tg-tcp" />
+            <option value="postgresql" />
+            <option value="redis" />
+            <option value="mqtt" />
+          </datalist>
           <select
             value={tlsMode}
             onChange={e => setTlsMode(e.target.value === 'passthrough' ? 'passthrough' : 'terminate')}

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react'
-import { ArrowDown, ArrowUp, Check, Copy, Download, Plus, RefreshCw, Search, Shield, Trash2, X } from 'lucide-react'
+import { ArrowDown, ArrowUp, Check, Copy, Download, Plus, RefreshCw, Search, Shield, Ticket, Trash2, X } from 'lucide-react'
 import { api, formatTime } from '../api'
 import { ConfirmModal } from './ConfirmModal'
 import type { AuditEvent, GatewayInfo, GatewaySettings, InviteRecord, TunnelApp, User } from '../types'
@@ -30,6 +30,7 @@ export function AdminView({ currentUserId }: { currentUserId?: string }) {
 
   const [inviteLabel, setInviteLabel] = useState('')
   const [inviteUses, setInviteUses] = useState(1)
+  const [inviteExpiresDays, setInviteExpiresDays] = useState(0)
   const [newInviteCode, setNewInviteCode] = useState('')
   const [copied, setCopied] = useState(false)
   const [error, setError] = useState('')
@@ -135,10 +136,16 @@ export function AdminView({ currentUserId }: { currentUserId?: string }) {
     try {
       const r = await api<{ code: string }>('/api/admin/invites', {
         method: 'POST',
-        body: JSON.stringify({ label: inviteLabel.trim(), maxUses: inviteUses }),
+        body: JSON.stringify({
+          label: inviteLabel.trim(),
+          maxUses: Math.max(1, Math.min(1000, inviteUses)),
+          expiresDays: inviteExpiresDays,
+        }),
       })
       setNewInviteCode(r.code)
       setInviteLabel('')
+      setInviteUses(1)
+      setInviteExpiresDays(0)
       await loadAll()
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Invite creation failed')
@@ -158,6 +165,17 @@ export function AdminView({ currentUserId }: { currentUserId?: string }) {
   }
 
   const hasFilters = !!(auditQuery || auditAction || auditApp || auditActor || auditSort !== 'newest')
+  const nowSec = Math.floor(Date.now() / 1000)
+  const getInviteStatus = (inv: InviteRecord): { label: string; cls: string; bar: string } => {
+    if (inv.expiresAt > 0 && inv.expiresAt < nowSec) {
+      return { label: 'Expired', cls: 'bg-red-50 text-red-700 border border-red-200', bar: 'bg-red-500' }
+    }
+    if (inv.maxUses > 0 && inv.uses >= inv.maxUses) {
+      return { label: 'Used up', cls: 'bg-amber-50 text-amber-700 border border-amber-200', bar: 'bg-amber-500' }
+    }
+    return { label: 'Active', cls: 'bg-emerald-50 text-emerald-700 border border-emerald-200', bar: 'bg-emerald-600' }
+  }
+  const activeInviteCount = invites.filter(inv => getInviteStatus(inv).label === 'Active').length
 
   return (
     <div className="space-y-6">
@@ -256,64 +274,153 @@ export function AdminView({ currentUserId }: { currentUserId?: string }) {
           </div>
         </div>
 
-        <div className="rounded-2xl bg-white border border-slate-200 p-5 space-y-3 shadow-xs">
-          <h3 className="text-sm font-semibold text-slate-900">Invite Codes</h3>
-          <form onSubmit={createInvite} className="flex flex-wrap gap-2">
-            <input
-              value={inviteLabel}
-              onChange={e => setInviteLabel(e.target.value)}
-              placeholder="Label (e.g. friend)"
-              className="flex-1 min-w-[140px] rounded-lg bg-white border border-slate-300 px-3 py-1.5 text-xs text-slate-900 placeholder-slate-400"
-            />
-            <input
-              type="number"
-              min={1}
-              max={100}
-              value={inviteUses}
-              onChange={e => setInviteUses(Number(e.target.value) || 1)}
-              className="w-16 rounded-lg bg-white border border-slate-300 px-2 py-1.5 text-xs font-mono text-slate-900"
-            />
-            <button type="submit" className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white cursor-pointer">
-              <Plus className="w-3.5 h-3.5" /> Generate
-            </button>
+        <div className="rounded-2xl bg-white border border-slate-200 p-5 space-y-4 shadow-xs">
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <h3 className="text-sm font-semibold text-slate-900 inline-flex items-center gap-1.5">
+                <Ticket className="w-4 h-4 text-emerald-600" />
+                Invite Codes
+              </h3>
+              <p className="text-[11px] text-slate-500 mt-0.5">
+                Single-use or multi-use codes for private signup
+              </p>
+            </div>
+            <span className="text-[11px] font-mono px-2 py-0.5 rounded-full bg-slate-100 border border-slate-200 text-slate-600 whitespace-nowrap">
+              {activeInviteCount} active / {invites.length}
+            </span>
+          </div>
+
+          <form onSubmit={createInvite} className="rounded-xl bg-slate-50 border border-slate-200 p-3 space-y-2.5">
+            <div className="grid sm:grid-cols-12 gap-2.5 items-end">
+              <label className="sm:col-span-5 block space-y-1">
+                <span className="block text-[11px] font-medium text-slate-600">Label</span>
+                <input
+                  value={inviteLabel}
+                  onChange={e => setInviteLabel(e.target.value)}
+                  placeholder="e.g. Alice, beta-team"
+                  className="w-full rounded-lg bg-white border border-slate-300 px-3 py-1.5 text-xs text-slate-900 placeholder-slate-400 focus:outline-none focus:border-emerald-600"
+                />
+              </label>
+              <label className="sm:col-span-2 block space-y-1">
+                <span className="block text-[11px] font-medium text-slate-600">Max uses</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={1000}
+                  value={inviteUses}
+                  onChange={e => setInviteUses(Number(e.target.value) || 1)}
+                  className="w-full rounded-lg bg-white border border-slate-300 px-2.5 py-1.5 text-xs font-mono text-slate-900 focus:outline-none focus:border-emerald-600"
+                />
+              </label>
+              <label className="sm:col-span-3 block space-y-1">
+                <span className="block text-[11px] font-medium text-slate-600">Expires</span>
+                <select
+                  value={inviteExpiresDays}
+                  onChange={e => setInviteExpiresDays(Number(e.target.value))}
+                  className="w-full rounded-lg bg-white border border-slate-300 px-2 py-1.5 text-xs text-slate-900 focus:outline-none focus:border-emerald-600"
+                >
+                  <option value={0}>Never</option>
+                  <option value={1}>1 day</option>
+                  <option value={7}>7 days</option>
+                  <option value={30}>30 days</option>
+                  <option value={90}>90 days</option>
+                </select>
+              </label>
+              <button
+                type="submit"
+                className="sm:col-span-2 h-[30px] inline-flex items-center justify-center gap-1 px-3 text-xs font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white cursor-pointer whitespace-nowrap"
+              >
+                <Plus className="w-3.5 h-3.5" /> Create
+              </button>
+            </div>
           </form>
 
           {newInviteCode && (
-            <div className="flex items-center gap-2 rounded-lg bg-emerald-50 border border-emerald-200 px-3 py-2 text-xs">
-              <code className="flex-1 text-emerald-800 font-medium">{newInviteCode}</code>
-              <button
-                type="button"
-                onClick={() => {
-                  void navigator.clipboard.writeText(newInviteCode)
-                  setCopied(true)
-                  setTimeout(() => setCopied(false), 1500)
-                }}
-                className="text-emerald-800 hover:text-emerald-950 inline-flex items-center gap-1 cursor-pointer"
-              >
-                {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />} Copy
-              </button>
+            <div className="rounded-xl bg-emerald-50 border border-emerald-200 p-3 space-y-2 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-medium text-emerald-800">Invite code created — copy it now (shown only once)</span>
+                <button
+                  type="button"
+                  onClick={() => setNewInviteCode('')}
+                  className="text-emerald-700 hover:text-emerald-900 cursor-pointer"
+                  aria-label="Dismiss invite code"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+              <div className="flex items-center gap-2">
+                <code className="flex-1 min-w-0 truncate rounded-lg bg-white border border-emerald-200 px-2.5 py-1.5 text-emerald-800 font-medium">
+                  {newInviteCode}
+                </code>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void navigator.clipboard.writeText(newInviteCode)
+                    setCopied(true)
+                    setTimeout(() => setCopied(false), 1500)
+                  }}
+                  className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-medium inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                >
+                  {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                  {copied ? 'Copied' : 'Copy'}
+                </button>
+              </div>
             </div>
           )}
 
-          <div className="divide-y divide-slate-200 text-xs">
+          <div className="space-y-2 text-xs max-h-72 overflow-y-auto pr-0.5">
             {invites.length === 0 ? (
-              <div className="py-2 text-slate-400">No active invites.</div>
-            ) : invites.map(inv => (
-              <div key={inv.id} className="py-2 flex items-center justify-between gap-2">
-                <div>
-                  <span className="text-slate-900">{inv.label || inv.id}</span>
-                  <span className="text-slate-500 font-mono ml-2">uses {inv.uses}/{inv.maxUses}</span>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setPendingConfirm({ kind: 'deleteInvite', invite: inv })}
-                  className="text-slate-400 hover:text-red-600 cursor-pointer"
-                  aria-label="Delete invite"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                </button>
+              <div className="rounded-xl border border-dashed border-slate-300 px-4 py-6 text-center text-slate-500">
+                No invite codes yet. Create one above to share private signup access.
               </div>
-            ))}
+            ) : invites.map(inv => {
+              const status = getInviteStatus(inv)
+              const pct = Math.min(100, Math.round((inv.uses / Math.max(1, inv.maxUses)) * 100))
+              return (
+                <div key={inv.id} className="rounded-xl bg-slate-50 border border-slate-200 p-3 space-y-2 hover:border-slate-300 transition-colors">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-semibold text-slate-900 truncate">
+                          {inv.label || 'Untitled invite'}
+                        </span>
+                        <span className={`px-1.5 py-0.5 rounded-full text-[10px] font-semibold ${status.cls}`}>
+                          {status.label}
+                        </span>
+                      </div>
+                      <div className="font-mono text-[10px] text-slate-400">
+                        id: {inv.id}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setPendingConfirm({ kind: 'deleteInvite', invite: inv })}
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-transparent text-slate-400 hover:text-red-600 hover:bg-red-50 hover:border-red-200 cursor-pointer shrink-0"
+                      aria-label={`Revoke invite ${inv.label || inv.id}`}
+                      title="Revoke invite"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between text-[11px] text-slate-600">
+                      <span>Usage</span>
+                      <span className="font-mono font-medium text-slate-800">{inv.uses} / {inv.maxUses} used</span>
+                    </div>
+                    <div className="h-1.5 w-full rounded-full bg-slate-100 border border-slate-200 overflow-hidden">
+                      <div className={`h-full rounded-full transition-all ${status.bar}`} style={{ width: `${pct}%` }} />
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-slate-500">
+                    <span>Created {formatTime(inv.createdAt)}</span>
+                    {inv.createdBy && <span>by <span className="font-mono text-slate-700">{inv.createdBy}</span></span>}
+                    <span>{inv.expiresAt > 0 ? `Expires ${formatTime(inv.expiresAt)}` : 'Never expires'}</span>
+                  </div>
+                </div>
+              )
+            })}
           </div>
         </div>
       </div>

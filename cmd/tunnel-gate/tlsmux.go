@@ -219,7 +219,7 @@ func (s *Server) proxyTLSMuxToSession(conn net.Conn, peeked []byte, sni, alpn st
 	}
 	as.tlsConns.Add(1)
 	s.totalTCPConns.Add(1)
-	transport.BridgeCount(clientStream, stream, &as.bytesOut, &as.bytesIn)
+	transport.BridgeCount(clientStream, &countingConn{Conn: stream, sess: as, srv: s}, nil, nil)
 }
 
 func (s *Server) spliceToCaddy(conn net.Conn, peeked []byte) {

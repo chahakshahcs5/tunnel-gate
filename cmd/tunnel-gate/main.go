@@ -327,6 +327,30 @@ func newServer(addr, httpAddr, dataPath, adminToken, reservedHost string, log *s
 
 var errNoRoute = errors.New("no live tunnel for host")
 
+type countingConn struct {
+	net.Conn
+	sess *activeSession
+	srv  *Server
+}
+
+func (c *countingConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 {
+		c.sess.bytesOut.Add(int64(n))
+		c.srv.totalBytesOut.Add(int64(n))
+	}
+	return n, err
+}
+
+func (c *countingConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	if n > 0 {
+		c.sess.bytesIn.Add(int64(n))
+		c.srv.totalBytesIn.Add(int64(n))
+	}
+	return n, err
+}
+
 func (s *Server) dialHTTPBackend(_ context.Context, _, addr string) (net.Conn, error) {
 	host := normalizeHost(addr)
 	sess := s.findSessionForHost(host)
@@ -344,7 +368,7 @@ func (s *Server) dialHTTPBackend(_ context.Context, _, addr string) (net.Conn, e
 	sess.httpReqs.Add(1)
 	s.totalHTTPReqs.Add(1)
 	_ = stream.SetDeadline(time.Time{})
-	return stream, nil
+	return &countingConn{Conn: stream, sess: sess, srv: s}, nil
 }
 
 func (s *Server) findSessionForHost(host string) *activeSession {
