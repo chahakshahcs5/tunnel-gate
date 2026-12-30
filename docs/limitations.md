@@ -24,9 +24,9 @@ Honest overview of technical, cloud-provider, and protocol limitations — along
     ```
     LimitExceeded: Limit for ipv6-flexible-cidrs-allowed-count-per-vcn of 0 has been already reached.
     ```
-  - **What works right now on Free Tier:**
+  - **What works right now on Free Tier (empirically verified):**
     - Full **dual-stack primary IPv6** (`VCN /56` → `subnet /64` → `::/0` route → VNIC primary IPv6 + `AAAA` records).
-    - **Individual secondary IPv6 addresses** (up to **32 per VNIC**).
+    - **Individual secondary IPv6 addresses** (up to **32 per VNIC**; verified live by assigning 2 secondary IPv6s, binding both on the exact same port `:15432`, and reaching each independently).
   - **How to unlock `/80` per-app IPv6 later:** upgrade/request a service-limit increase in OCI Console for `ipv6-flexible-cidrs-allowed-count-per-vcn` (`>= 1`).
 
 ---

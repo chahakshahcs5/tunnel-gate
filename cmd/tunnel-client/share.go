@@ -32,13 +32,32 @@ func runShareCommand(args []string) error {
 	basicUser := fs.String("basic-user", "", "optional HTTP Basic Auth username")
 	basicPass := fs.String("basic-pass", "", "optional HTTP Basic Auth password")
 	accessToken := fs.String("access-token", "", "optional header/query access token (X-TunnelGate-Token)")
-	if err := fs.Parse(args); err != nil {
+	// Allow flags both before AND after the positional target (e.g. `share 3000 --server ... --token ...`).
+	var targetRaw string
+	var flagArgs []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if strings.HasPrefix(a, "-") {
+			flagArgs = append(flagArgs, a)
+			if !strings.Contains(a, "=") && i+1 < len(args) {
+				i++
+				flagArgs = append(flagArgs, args[i])
+			}
+			continue
+		}
+		if targetRaw == "" {
+			targetRaw = a
+		} else {
+			flagArgs = append(flagArgs, a)
+		}
+	}
+	if err := fs.Parse(flagArgs); err != nil {
 		return err
 	}
-	if fs.NArg() < 1 {
+	if targetRaw == "" {
 		return errors.New("usage: tunnel-client share <port|host:port|http://...> [--server URL] [--token tg_pat_...]")
 	}
-	target := normalizeShareTarget(fs.Arg(0))
+	target := normalizeShareTarget(targetRaw)
 	srv := strings.TrimRight(strings.TrimSpace(*server), "/")
 	if srv == "" {
 		return errors.New("missing --server (or TUNNELGATE_SERVER env var)")
