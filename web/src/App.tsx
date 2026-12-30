@@ -185,7 +185,7 @@ export default function App() {
             {overview && (
               <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
                 {[
-                  ['Online', `${overview.appsOnline} / ${overview.appsTotal}${overview.quotas && !auth.isAdmin ? ` (max ${overview.quotas.maxApps})` : ''}`],
+                  ['Online', `${overview.appsOnline} / ${overview.appsTotal}${overview.quotas && !auth.isAdmin ? ` (max ${overview.quotas.maxApps < 0 ? '∞' : overview.quotas.maxApps})` : ''}`],
                   ['Ports Used', `${overview.portsUsed}${overview.quotas && !auth.isAdmin ? ` / ${overview.quotas.maxPorts}` : ''}`],
                   ['HTTP Requests', String(overview.httpRequests)],
                   ['Traffic', `${formatBytes(overview.bytesIn + overview.bytesOut)}`],

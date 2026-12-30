@@ -61,6 +61,9 @@ type GatewaySettings struct {
 	DefaultMaxApps          int  `json:"defaultMaxApps"`
 	DefaultMaxPorts         int  `json:"defaultMaxPorts"`
 	DefaultMaxCustomDomains int  `json:"defaultMaxCustomDomains"`
+	AllowAnonShare          bool `json:"allowAnonShare"`
+	AnonMaxGlobal           int  `json:"anonMaxGlobal"`
+	AnonMaxTTLMinutes       int  `json:"anonMaxTtlMinutes"`
 }
 
 func openDB(path string) (*sql.DB, error) {
@@ -148,6 +151,7 @@ func initSchema(db *sql.DB) error {
 			tls_routes_json TEXT NOT NULL DEFAULT '[]',
 			access_json TEXT NOT NULL DEFAULT '{}',
 			ephemeral INTEGER NOT NULL DEFAULT 0,
+			anon_ip TEXT NOT NULL DEFAULT '',
 			created_at INTEGER NOT NULL,
 			updated_at INTEGER NOT NULL
 		)`,
@@ -173,6 +177,7 @@ func initSchema(db *sql.DB) error {
 		`ALTER TABLE apps ADD COLUMN tls_routes_json TEXT NOT NULL DEFAULT '[]'`,
 		`ALTER TABLE apps ADD COLUMN access_json TEXT NOT NULL DEFAULT '{}'`,
 		`ALTER TABLE apps ADD COLUMN ephemeral INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE apps ADD COLUMN anon_ip TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE invites ADD COLUMN max_apps INTEGER`,
 		`ALTER TABLE invites ADD COLUMN max_ports INTEGER`,
 	} {
@@ -183,12 +188,15 @@ func initSchema(db *sql.DB) error {
 	return nil
 }
 
-func (s *Server) seedDefaultSettings(allowSignup bool) error {
+func (s *Server) seedDefaultSettings(allowSignup, allowAnonShare bool) error {
 	defaults := map[string]string{
 		"allow_signup":               strconv.FormatBool(allowSignup),
 		"default_max_apps":           strconv.Itoa(defaultUserMaxApps),
 		"default_max_ports":          strconv.Itoa(defaultUserMaxPorts),
 		"default_max_custom_domains": strconv.Itoa(defaultUserMaxCustomDomains),
+		"allow_anon_share":           strconv.FormatBool(allowAnonShare),
+		"anon_max_global":            strconv.Itoa(defaultAnonMaxGlobal),
+		"anon_max_ttl_minutes":       strconv.Itoa(defaultAnonMaxTTLMin),
 	}
 	for k, v := range defaults {
 		if _, err := s.db.Exec(`INSERT OR IGNORE INTO settings(key, value) VALUES(?, ?)`, k, v); err != nil {
@@ -215,24 +223,27 @@ func (s *Server) setSetting(key, value string) error {
 }
 
 func (s *Server) loadSettings() GatewaySettings {
-	atoi := func(k string, def int) int {
+	atoiMin := func(k string, def, minVal int) int {
 		n, err := strconv.Atoi(s.getSetting(k, strconv.Itoa(def)))
-		if err != nil || n < 0 {
+		if err != nil || n < minVal {
 			return def
 		}
 		return n
 	}
 	return GatewaySettings{
 		AllowSignup:             s.getSetting("allow_signup", "false") == "true",
-		DefaultMaxApps:          atoi("default_max_apps", defaultUserMaxApps),
-		DefaultMaxPorts:         atoi("default_max_ports", defaultUserMaxPorts),
-		DefaultMaxCustomDomains: atoi("default_max_custom_domains", defaultUserMaxCustomDomains),
+		DefaultMaxApps:          atoiMin("default_max_apps", defaultUserMaxApps, -1),
+		DefaultMaxPorts:         atoiMin("default_max_ports", defaultUserMaxPorts, 0),
+		DefaultMaxCustomDomains: atoiMin("default_max_custom_domains", defaultUserMaxCustomDomains, 0),
+		AllowAnonShare:          s.getSetting("allow_anon_share", strconv.FormatBool(s.anonDefaultEnabled)) == "true",
+		AnonMaxGlobal:           atoiMin("anon_max_global", defaultAnonMaxGlobal, 1),
+		AnonMaxTTLMinutes:       atoiMin("anon_max_ttl_minutes", defaultAnonMaxTTLMin, 5),
 	}
 }
 
 func (s *Server) attachDB(db *sql.DB, legacyAppsPath string, defaultAllowSignup bool) error {
 	s.db = db
-	if err := s.seedDefaultSettings(defaultAllowSignup); err != nil {
+	if err := s.seedDefaultSettings(defaultAllowSignup, s.anonDefaultEnabled); err != nil {
 		return err
 	}
 	if s.getSetting("migrated_apps_json", "") != "1" {
@@ -276,7 +287,7 @@ func (s *Server) migrateLegacyAppsJSON(path string) error {
 }
 
 func (s *Server) loadAppsFromDB() error {
-	rows, err := s.db.Query(`SELECT id, owner_user_id, name, secret_hash, domains_json, tcp_ports_json, udp_ports_json, disabled, allow_self_domains, allow_self_ports, allow_specific_ports, max_self_ports, tls_routes_json, access_json, ephemeral, created_at, updated_at FROM apps`)
+	rows, err := s.db.Query(`SELECT id, owner_user_id, name, secret_hash, domains_json, tcp_ports_json, udp_ports_json, disabled, allow_self_domains, allow_self_ports, allow_specific_ports, max_self_ports, tls_routes_json, access_json, ephemeral, anon_ip, created_at, updated_at FROM apps`)
 	if err != nil {
 		return err
 	}
@@ -284,12 +295,12 @@ func (s *Server) loadAppsFromDB() error {
 	loaded := map[string]App{}
 	for rows.Next() {
 		var (
-			a                                       App
+			a                                          App
 			domJSON, tcpJSON, udpJSON, tlsJSON, accJSON string
-			disabled, selfDom, selfPort, specPort, eph  int
+			disabled, selfDom, selfPort, specPort, eph int
 		)
 		if err := rows.Scan(&a.ID, &a.OwnerUserID, &a.Name, &a.SecretHash, &domJSON, &tcpJSON, &udpJSON,
-			&disabled, &selfDom, &selfPort, &specPort, &a.MaxSelfPorts, &tlsJSON, &accJSON, &eph, &a.CreatedAt, &a.UpdatedAt); err != nil {
+			&disabled, &selfDom, &selfPort, &specPort, &a.MaxSelfPorts, &tlsJSON, &accJSON, &eph, &a.AnonIP, &a.CreatedAt, &a.UpdatedAt); err != nil {
 			return err
 		}
 		_ = json.Unmarshal([]byte(domJSON), &a.Domains)
@@ -331,8 +342,8 @@ func (s *Server) upsertAppDB(a App) error {
 	tlsJSON, _ := json.Marshal(tlsRules)
 	accJSON, _ := json.Marshal(a.Access)
 	_, err := s.db.Exec(`INSERT INTO apps
-		(id, owner_user_id, name, secret_hash, domains_json, tcp_ports_json, udp_ports_json, disabled, allow_self_domains, allow_self_ports, allow_specific_ports, max_self_ports, tls_routes_json, access_json, ephemeral, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		(id, owner_user_id, name, secret_hash, domains_json, tcp_ports_json, udp_ports_json, disabled, allow_self_domains, allow_self_ports, allow_specific_ports, max_self_ports, tls_routes_json, access_json, ephemeral, anon_ip, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			owner_user_id=excluded.owner_user_id,
 			name=excluded.name,
@@ -348,10 +359,11 @@ func (s *Server) upsertAppDB(a App) error {
 			tls_routes_json=excluded.tls_routes_json,
 			access_json=excluded.access_json,
 			ephemeral=excluded.ephemeral,
+			anon_ip=excluded.anon_ip,
 			updated_at=excluded.updated_at`,
 		a.ID, a.OwnerUserID, a.Name, a.SecretHash, string(domJSON), string(tcpJSON), string(udpJSON),
 		boolInt(a.Disabled), boolInt(a.AllowSelfDomains), boolInt(a.AllowSelfPorts), boolInt(a.AllowSpecificPorts),
-		a.MaxSelfPorts, string(tlsJSON), string(accJSON), boolInt(a.Ephemeral), a.CreatedAt, a.UpdatedAt)
+		a.MaxSelfPorts, string(tlsJSON), string(accJSON), boolInt(a.Ephemeral), a.AnonIP, a.CreatedAt, a.UpdatedAt)
 	return err
 }
 

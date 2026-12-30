@@ -138,6 +138,7 @@ flowchart LR
 - GET /healthz         -> {ok, apps, online}
 - GET /llms.txt        -> this guide (alias: GET /docs)
 - GET /openapi.json    -> OpenAPI 3.1 schema
+- POST /api/public/share -> create 1 anonymous ephemeral HTTPS tunnel (when enabled by admin; HTTP/HTTPS only, 1 active/IP, rate-limited, max lifetime)
 
 ### Client self-service (X-Tunnel-App + Bearer <app-secret>)
 - GET /api/me           -> own config, live session stats, gateway firewall ranges (plus free ports if allowSelfPorts)
@@ -461,7 +462,7 @@ func (s *Server) handleOpenAPI(w http.ResponseWriter, _ *http.Request) {
 						"label":     map[string]any{"type": "string"},
 						"maxUses":   map[string]any{"type": "integer"},
 						"uses":      map[string]any{"type": "integer"},
-						"maxApps":   map[string]any{"type": "integer", "description": "Optional per-invite tunnels/services quota granted on signup (omitted = gateway default)"},
+						"maxApps":   map[string]any{"type": "integer", "description": "Optional per-invite tunnels/services quota granted on signup (-1 = unlimited; omitted = gateway default)"},
 						"maxPorts":  map[string]any{"type": "integer", "description": "Optional per-invite raw TCP/UDP port quota granted on signup (0 = HTTPS/TLS only; omitted = gateway default)"},
 						"expiresAt": map[string]any{"type": "integer"},
 						"createdBy": map[string]any{"type": "string"},
@@ -473,7 +474,7 @@ func (s *Server) handleOpenAPI(w http.ResponseWriter, _ *http.Request) {
 					"properties": map[string]any{
 						"label":       map[string]any{"type": "string"},
 						"maxUses":     map[string]any{"type": "integer", "minimum": 1, "maximum": 1000, "default": 1},
-						"maxApps":     map[string]any{"type": "integer", "minimum": 0, "maximum": 1000, "description": "Optional tunnels/services quota override granted on signup"},
+						"maxApps":     map[string]any{"type": "integer", "minimum": -1, "maximum": 1000, "description": "Optional tunnels/services quota override granted on signup (-1 = unlimited)"},
 						"maxPorts":    map[string]any{"type": "integer", "minimum": 0, "maximum": 10000, "description": "Optional raw TCP/UDP port quota override granted on signup (0 = HTTPS/TLS only)"},
 						"expiresDays": map[string]any{"type": "integer", "minimum": 0, "description": "0 means never expires"},
 					},
@@ -517,6 +518,24 @@ func (s *Server) handleOpenAPI(w http.ResponseWriter, _ *http.Request) {
 						"defaultMaxApps":          map[string]any{"type": "integer", "minimum": 0},
 						"defaultMaxPorts":         map[string]any{"type": "integer", "minimum": 0},
 						"defaultMaxCustomDomains": map[string]any{"type": "integer", "minimum": 0},
+						"allowAnonShare":          map[string]any{"type": "boolean"},
+						"anonMaxGlobal":           map[string]any{"type": "integer", "minimum": 1, "maximum": 200},
+						"anonMaxTtlMinutes":       map[string]any{"type": "integer", "minimum": 5, "maximum": 1440},
+					},
+				},
+				"PublicShareInput": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"access": map[string]any{"$ref": "#/components/schemas/AccessInput"},
+					},
+				},
+				"PublicShareResponse": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"app":           map[string]any{"$ref": "#/components/schemas/App"},
+						"secret":        map[string]any{"type": "string"},
+						"clientConfig":  map[string]any{"type": "object"},
+						"maxTtlMinutes": map[string]any{"type": "integer"},
 					},
 				},
 				"SettingsResponse": map[string]any{
@@ -727,6 +746,17 @@ func (s *Server) handleOpenAPI(w http.ResponseWriter, _ *http.Request) {
 			"/healthz":      map[string]any{"get": map[string]any{"summary": "Health check", "responses": map[string]any{"200": okResp("Healthy", "#/components/schemas/HealthResponse")}}},
 			"/llms.txt":     map[string]any{"get": map[string]any{"summary": "Markdown guide for users and AI agents", "responses": map[string]any{"200": map[string]any{"description": "Markdown guide"}}}},
 			"/openapi.json": map[string]any{"get": map[string]any{"summary": "OpenAPI 3.1 schema", "responses": map[string]any{"200": map[string]any{"description": "OpenAPI JSON"}}}},
+			"/api/public/share": map[string]any{"post": map[string]any{
+				"tags":        []string{"public"},
+				"summary":     "Create an anonymous ephemeral HTTPS-only quick tunnel (1 active/IP, rate-limited, max lifetime; requires allowAnonShare)",
+				"requestBody": reqBody("#/components/schemas/PublicShareInput", false),
+				"responses": map[string]any{
+					"201": okResp("Created anonymous quick tunnel", "#/components/schemas/PublicShareResponse"),
+					"400": errResp("Invalid input or no defaultDomain"),
+					"403": errResp("Anonymous quick tunnels disabled"),
+					"429": errResp("Rate limited, IP already has an active tunnel, or global cap reached"),
+				},
+			}},
 			"/api/auth/me": map[string]any{"get": map[string]any{
 				"tags":      []string{"auth"},
 				"summary":   "Current auth state, setupRequired, allowSignup, defaultDomain, and user (if signed in)",

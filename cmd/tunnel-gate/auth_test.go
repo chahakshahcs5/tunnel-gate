@@ -209,9 +209,36 @@ func TestSQLiteAuthMigrationRBACAndQuotas(t *testing.T) {
 	if r := do("DELETE", "/api/admin/invites", "", csrf, adminCookie); r.Code != 400 {
 		t.Fatalf("expected 400 on purge without stale=true, got %d", r.Code)
 	}
-	r = do("DELETE", "/api/admin/invites?stale=true", "", csrf, adminCookie)
-	if r.Code != 200 || !strings.Contains(r.Body.String(), `"deleted":1`) {
+	if r := do("DELETE", "/api/admin/invites?stale=true", "", csrf, adminCookie); r.Code != 200 || !strings.Contains(r.Body.String(), `"deleted":1`) {
 		t.Fatalf("expected stale purge deleted=1, got %d %s", r.Code, r.Body.String())
+	}
+
+	// Unlimited services (-1) with 0 raw TCP/UDP ports invite.
+	r = do("POST", "/api/admin/invites", `{"label":"unlimited-tls","maxUses":1,"maxApps":-1,"maxPorts":0}`, csrf, adminCookie)
+	if r.Code != 201 {
+		t.Fatalf("create unlimited invite failed: %d %s", r.Code, r.Body.String())
+	}
+	var unlInv struct {
+		Code string `json:"code"`
+	}
+	_ = json.Unmarshal(r.Body.Bytes(), &unlInv)
+	r = do("POST", "/api/auth/signup", `{"username":"dave","password":"password123","inviteCode":"`+unlInv.Code+`"}`, csrf, nil)
+	if r.Code != 201 {
+		t.Fatalf("dave signup failed: %d %s", r.Code, r.Body.String())
+	}
+	var daveCookie *http.Cookie
+	for _, c := range r.Result().Cookies() {
+		if c.Name == sessionCookieName {
+			daveCookie = c
+		}
+	}
+	for _, svc := range []string{"svc1", "svc2", "svc3", "svc4"} {
+		if r := do("POST", "/api/apps", `{"name":"`+svc+`"}`, csrf, daveCookie); r.Code != 201 {
+			t.Fatalf("expected unlimited user to create %s, got %d %s", svc, r.Code, r.Body.String())
+		}
+	}
+	if r := do("POST", "/api/apps", `{"name":"svc5","allocateTcp":1}`, csrf, daveCookie); r.Code != 403 {
+		t.Fatalf("expected 403 for 0-port unlimited user allocating tcp, got %d %s", r.Code, r.Body.String())
 	}
 
 	// Alice cannot access admin endpoints or legacy-app.

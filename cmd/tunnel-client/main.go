@@ -135,6 +135,14 @@ func main() {
 		}
 		return
 	}
+	if len(os.Args) > 1 && isShorthandShareArg(os.Args[1]) {
+		shorthand := append([]string{strings.TrimLeft(os.Args[1], "-")}, os.Args[2:]...)
+		if err := runShareCommand(shorthand); err != nil {
+			fmt.Fprintf(os.Stderr, "tunnel-client share: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
 	cfgPath := flag.String("config", "tunnel-client.json", "path to JSON config file")
 	reloadInterval := flag.Duration("reload-interval", 2*time.Second, "poll interval to reload config changes (0 disables)")
 	whoami := flag.Bool("whoami", false, "print this client's registered config, live session stats, and firewall pool from /api/me and exit")

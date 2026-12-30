@@ -425,7 +425,7 @@ func (s *Server) handleAuthSignup(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		consumedInviteID = invID
-		if maxApps.Valid && maxApps.Int64 >= 0 {
+		if maxApps.Valid && maxApps.Int64 >= -1 {
 			userMaxApps = int(maxApps.Int64)
 		}
 		if maxPorts.Valid && maxPorts.Int64 >= 0 {
@@ -628,7 +628,7 @@ func (s *Server) handleAdminCreateUser(w http.ResponseWriter, r *http.Request, c
 	maxApps := settings.DefaultMaxApps
 	maxPorts := settings.DefaultMaxPorts
 	maxCust := settings.DefaultMaxCustomDomains
-	if in.MaxApps != nil && *in.MaxApps >= 0 {
+	if in.MaxApps != nil && *in.MaxApps >= -1 {
 		maxApps = *in.MaxApps
 	}
 	if in.MaxPorts != nil && *in.MaxPorts >= 0 {
@@ -716,7 +716,7 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request, c
 		}
 		u.Role = role
 	}
-	if in.MaxApps != nil && *in.MaxApps >= 0 {
+	if in.MaxApps != nil && *in.MaxApps >= -1 {
 		u.MaxApps = *in.MaxApps
 	}
 	if in.MaxPorts != nil && *in.MaxPorts >= 0 {
@@ -931,8 +931,8 @@ func (s *Server) handleAdminCreateInvite(w http.ResponseWriter, r *http.Request,
 	var maxAppsVal, maxPortsVal any
 	var maxAppsPtr, maxPortsPtr *int
 	if in.MaxApps != nil {
-		if *in.MaxApps < 0 || *in.MaxApps > 1000 {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "maxApps must be between 0 and 1000"})
+		if *in.MaxApps < -1 || *in.MaxApps > 1000 {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "maxApps must be -1 (unlimited) or between 0 and 1000"})
 			return
 		}
 		v := *in.MaxApps
@@ -1004,6 +1004,9 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 		DefaultMaxApps          *int  `json:"defaultMaxApps"`
 		DefaultMaxPorts         *int  `json:"defaultMaxPorts"`
 		DefaultMaxCustomDomains *int  `json:"defaultMaxCustomDomains"`
+		AllowAnonShare          *bool `json:"allowAnonShare"`
+		AnonMaxGlobal           *int  `json:"anonMaxGlobal"`
+		AnonMaxTTLMinutes       *int  `json:"anonMaxTtlMinutes"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&in); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
@@ -1012,7 +1015,7 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 	if in.AllowSignup != nil {
 		_ = s.setSetting("allow_signup", strconv.FormatBool(*in.AllowSignup))
 	}
-	if in.DefaultMaxApps != nil && *in.DefaultMaxApps >= 0 {
+	if in.DefaultMaxApps != nil && *in.DefaultMaxApps >= -1 {
 		_ = s.setSetting("default_max_apps", strconv.Itoa(*in.DefaultMaxApps))
 	}
 	if in.DefaultMaxPorts != nil && *in.DefaultMaxPorts >= 0 {
@@ -1021,8 +1024,17 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 	if in.DefaultMaxCustomDomains != nil && *in.DefaultMaxCustomDomains >= 0 {
 		_ = s.setSetting("default_max_custom_domains", strconv.Itoa(*in.DefaultMaxCustomDomains))
 	}
+	if in.AllowAnonShare != nil {
+		_ = s.setSetting("allow_anon_share", strconv.FormatBool(*in.AllowAnonShare))
+	}
+	if in.AnonMaxGlobal != nil && *in.AnonMaxGlobal >= 1 && *in.AnonMaxGlobal <= 200 {
+		_ = s.setSetting("anon_max_global", strconv.Itoa(*in.AnonMaxGlobal))
+	}
+	if in.AnonMaxTTLMinutes != nil && *in.AnonMaxTTLMinutes >= 5 && *in.AnonMaxTTLMinutes <= 1440 {
+		_ = s.setSetting("anon_max_ttl_minutes", strconv.Itoa(*in.AnonMaxTTLMinutes))
+	}
 	st := s.loadSettings()
-	s.audit.record(AuditEvent{Action: "settings.update", Actor: c.Actor, Remote: clientIP(r), Detail: fmt.Sprintf("allowSignup=%t maxApps=%d maxPorts=%d maxCustom=%d", st.AllowSignup, st.DefaultMaxApps, st.DefaultMaxPorts, st.DefaultMaxCustomDomains)})
+	s.audit.record(AuditEvent{Action: "settings.update", Actor: c.Actor, Remote: clientIP(r), Detail: fmt.Sprintf("allowSignup=%t allowAnonShare=%t maxApps=%d maxPorts=%d maxCustom=%d anonGlobal=%d anonTTL=%dm", st.AllowSignup, st.AllowAnonShare, st.DefaultMaxApps, st.DefaultMaxPorts, st.DefaultMaxCustomDomains, st.AnonMaxGlobal, st.AnonMaxTTLMinutes)})
 	writeJSON(w, http.StatusOK, map[string]any{"settings": st})
 }
 

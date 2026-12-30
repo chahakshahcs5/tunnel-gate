@@ -134,6 +134,9 @@ export interface GatewaySettings {
   defaultMaxApps: number
   defaultMaxPorts: number
   defaultMaxCustomDomains: number
+  allowAnonShare?: boolean
+  anonMaxGlobal?: number
+  anonMaxTtlMinutes?: number
 }
 
 export interface AuditEvent {

@@ -71,6 +71,7 @@ type App struct {
 	TLSRules           []TLSRule    `json:"tlsRoutes,omitempty"`
 	Access             AccessConfig `json:"-"`
 	Ephemeral          bool         `json:"ephemeral,omitempty"`
+	AnonIP             string       `json:"-"`
 	Disabled           bool         `json:"disabled,omitempty"`
 	AllowSelfDomains   bool        `json:"allowSelfDomains,omitempty"`
 	AllowSelfPorts     bool        `json:"allowSelfPorts,omitempty"`
@@ -129,9 +130,11 @@ type Server struct {
 	fwTCP              []PortRange
 	fwUDP              []PortRange
 	startedAt    int64
-	db           *sql.DB
-	authLimiter  *ipRateLimiter
-	audit        *auditLog
+	db                 *sql.DB
+	anonDefaultEnabled bool
+	authLimiter        *ipRateLimiter
+	anonLimiter        *ipRateLimiter
+	audit              *auditLog
 	log          *slog.Logger
 
 	totalHTTPReqs atomic.Int64
@@ -153,6 +156,7 @@ func main() {
 	dataPath := flag.String("data", "/var/lib/tunnel-gate/apps.json", "legacy JSON store path (auto-imported into SQLite on first boot)")
 	dbPath := flag.String("db", "/var/lib/tunnel-gate/tunnel-gate.db", "SQLite database path (empty to disable DB and use JSON only)")
 	allowSignup := flag.Bool("allow-signup", false, "allow open user signup without invite codes (initial default; changeable in Admin UI)")
+	allowAnonShare := flag.Bool("allow-anon-share", false, "allow anonymous quick HTTPS tunnels via POST /api/public/share (initial default; changeable in Admin UI)")
 	adminTokenFile := flag.String("admin-token-file", "/etc/tunnel-gate/admin_token", "admin bearer token file")
 	reservedHost := flag.String("panel-host", "tunnel.example.com", "host served directly by tunnel-gate")
 	defaultDomain := flag.String("default-domain", "", "default wildcard domain for auto-assigned app subdomains (e.g. trytunnelgate.example.com)")
@@ -187,6 +191,7 @@ func main() {
 	}
 	s := newServer(*addr, *httpAddr, *dataPath, adminTok, *reservedHost, log)
 	s.defaultDomain = normalizeHost(*defaultDomain)
+	s.anonDefaultEnabled = *allowAnonShare
 	s.caddyHTTPSAddr = strings.TrimSpace(*caddyHTTPSAddr)
 	s.caddyProxyProtocol = *caddyProxyProto
 	s.certs = newCertStore(*caddyCertDir)
@@ -265,6 +270,7 @@ func newServer(addr, httpAddr, dataPath, adminToken, reservedHost string, log *s
 		reservedHost: normalizeHost(reservedHost),
 		startedAt:    time.Now().Unix(),
 		authLimiter:  newIPRateLimiter(12, time.Minute),
+		anonLimiter:  newIPRateLimiter(anonRateLimitMax, anonRateLimitWindow),
 		audit:        newAuditLog(""),
 		log:          log,
 		apps:         map[string]App{},
@@ -404,6 +410,7 @@ func (s *Server) controlRoutes() http.Handler {
 	mux.HandleFunc("GET /llms.txt", s.handleLLMsTxt)
 	mux.HandleFunc("GET /docs", s.handleLLMsTxt)
 	mux.HandleFunc("GET /openapi.json", s.handleOpenAPI)
+	mux.HandleFunc("POST /api/public/share", s.handlePublicShare)
 
 	mux.HandleFunc("GET /api/auth/me", s.handleAuthMe)
 	mux.HandleFunc("POST /api/auth/setup", s.handleAuthSetup)
@@ -578,7 +585,21 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 		Detail:  fmt.Sprintf("domains=%v tcp=%v udp=%v", domains, tcpPorts, udpPorts),
 	})
 	s.log.Info("tunnel connected", "app", app.Name, "domains", domains, "tcp", tcpPorts, "udp", udpPorts)
+	var ttlTimer *time.Timer
+	if app.AnonIP != "" {
+		st := s.loadSettings()
+		ttlMin := st.AnonMaxTTLMinutes
+		if ttlMin <= 0 {
+			ttlMin = defaultAnonMaxTTLMin
+		}
+		ttlTimer = time.AfterFunc(time.Duration(ttlMin)*time.Minute, func() {
+			s.expireAnonTunnel(app.ID, app.Name)
+		})
+	}
 	<-sess.CloseChan()
+	if ttlTimer != nil {
+		ttlTimer.Stop()
+	}
 	s.dropSession(as)
 	s.audit.record(AuditEvent{
 		Action:  "tunnel.disconnect",
@@ -590,7 +611,7 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 	s.log.Info("tunnel disconnected", "app", app.Name)
 	if app.Ephemeral {
 		go func(id, name string) {
-			time.Sleep(15 * time.Second)
+			time.Sleep(anonGraceCleanupDelay)
 			s.mu.Lock()
 			if _, reconnected := s.sessions[id]; reconnected {
 				s.mu.Unlock()
@@ -1022,9 +1043,9 @@ func (s *Server) handleCreateApp(w http.ResponseWriter, r *http.Request, c calle
 	s.mu.Lock()
 	if !c.IsAdmin && c.User != nil {
 		uApps, uPorts, uCust := s.countUserResourcesLocked(c.User.ID, "")
-		if uApps+1 > c.User.MaxApps {
+		if c.User.MaxApps >= 0 && uApps+1 > c.User.MaxApps {
 			s.mu.Unlock()
-			writeJSON(w, http.StatusForbidden, map[string]any{"error": fmt.Sprintf("tunnel quota reached (%d/%d apps)", uApps, c.User.MaxApps)})
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": fmt.Sprintf("tunnel quota reached (%d/%d services)", uApps, c.User.MaxApps)})
 			return
 		}
 		if uPorts+in.AllocateTCP+in.AllocateUDP > c.User.MaxPorts {

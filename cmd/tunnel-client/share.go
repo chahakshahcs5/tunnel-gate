@@ -20,19 +20,38 @@ import (
 	"tunnel-gate/internal/transport"
 )
 
-// runShareCommand implements `tunnel-client share <port|target>`: registers a
-// temporary ephemeral tunnel with TunnelGate using a personal API token, prints
-// the live HTTPS URL, forwards traffic until Ctrl+C, and deletes the tunnel on exit.
+// defaultServerURL may be injected at build time via:
+// -ldflags "-X main.defaultServerURL=https://tunnel.example.com"
+// so distributed binaries work with just `tunnel-client 3000` or `tunnel-client --3000`.
+var defaultServerURL string
+
+func isShorthandShareArg(arg string) bool {
+	s := strings.TrimLeft(strings.TrimSpace(arg), "-")
+	if s == "" {
+		return false
+	}
+	n, err := strconv.Atoi(s)
+	return err == nil && n > 0 && n <= 65535
+}
+
+// runShareCommand implements `tunnel-client share <port|target>` (and shorthands
+// `tunnel-client 3000` / `tunnel-client --3000`):
+//   - With --token (or TUNNELGATE_TOKEN): authenticated ephemeral tunnel via POST /api/apps.
+//   - Without --token: anonymous quick HTTPS tunnel via POST /api/public/share (if enabled on the gateway).
 func runShareCommand(args []string) error {
 	fs := flag.NewFlagSet("share", flag.ContinueOnError)
-	server := fs.String("server", os.Getenv("TUNNELGATE_SERVER"), "TunnelGate base URL (e.g. https://tunnelgate.example.com)")
-	token := fs.String("token", os.Getenv("TUNNELGATE_TOKEN"), "Personal API token (tg_pat_...) or admin token")
-	name := fs.String("name", "", "optional custom subdomain label (auto-generated if omitted)")
+	srvDefault := os.Getenv("TUNNELGATE_SERVER")
+	if strings.TrimSpace(srvDefault) == "" {
+		srvDefault = defaultServerURL
+	}
+	server := fs.String("server", srvDefault, "TunnelGate base URL (e.g. https://tunnelgate.example.com)")
+	token := fs.String("token", os.Getenv("TUNNELGATE_TOKEN"), "Optional personal API token (tg_pat_...); omit for anonymous quick HTTPS tunnel")
+	name := fs.String("name", "", "optional custom subdomain label (authenticated mode only)")
 	ipAllow := fs.String("ip-allow", "", "optional comma-separated IP/CIDR allowlist")
 	basicUser := fs.String("basic-user", "", "optional HTTP Basic Auth username")
 	basicPass := fs.String("basic-pass", "", "optional HTTP Basic Auth password")
 	accessToken := fs.String("access-token", "", "optional header/query access token (X-TunnelGate-Token)")
-	// Allow flags both before AND after the positional target (e.g. `share 3000 --server ... --token ...`).
+	// Allow flags both before AND after the positional target (e.g. `share 3000 --server ...`).
 	var targetRaw string
 	var flagArgs []string
 	for i := 0; i < len(args); i++ {
@@ -55,7 +74,7 @@ func runShareCommand(args []string) error {
 		return err
 	}
 	if targetRaw == "" {
-		return errors.New("usage: tunnel-client share <port|host:port|http://...> [--server URL] [--token tg_pat_...]")
+		return errors.New("usage: tunnel-client [--]<port|host:port|http://...> [--server URL] [--token tg_pat_...]")
 	}
 	target := normalizeShareTarget(targetRaw)
 	srv := strings.TrimRight(strings.TrimSpace(*server), "/")
@@ -63,13 +82,14 @@ func runShareCommand(args []string) error {
 		return errors.New("missing --server (or TUNNELGATE_SERVER env var)")
 	}
 	tok := strings.TrimSpace(*token)
-	if tok == "" {
-		return errors.New("missing --token (or TUNNELGATE_TOKEN env var)")
-	}
+	anonMode := tok == ""
 
-	payload := map[string]any{"ephemeral": true}
-	if strings.TrimSpace(*name) != "" {
-		payload["name"] = strings.TrimSpace(*name)
+	payload := map[string]any{}
+	if !anonMode {
+		payload["ephemeral"] = true
+		if strings.TrimSpace(*name) != "" {
+			payload["name"] = strings.TrimSpace(*name)
+		}
 	}
 	access := map[string]any{}
 	if strings.TrimSpace(*ipAllow) != "" {
@@ -85,12 +105,18 @@ func runShareCommand(args []string) error {
 	if len(access) > 0 {
 		payload["access"] = access
 	}
+	endpoint := "/api/apps"
+	if anonMode {
+		endpoint = "/api/public/share"
+	}
 	body, _ := json.Marshal(payload)
-	req, err := http.NewRequest(http.MethodPost, srv+"/api/apps", bytes.NewReader(body))
+	req, err := http.NewRequest(http.MethodPost, srv+endpoint, bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Authorization", "Bearer "+tok)
+	if !anonMode {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
 	req.Header.Set("Content-Type", "application/json")
 
 	client := &http.Client{Timeout: 15 * time.Second}
@@ -109,8 +135,9 @@ func runShareCommand(args []string) error {
 			Name    string   `json:"name"`
 			Domains []string `json:"domains"`
 		} `json:"app"`
-		Secret       string `json:"secret"`
-		ClientConfig struct {
+		Secret        string `json:"secret"`
+		MaxTTLMinutes int    `json:"maxTtlMinutes"`
+		ClientConfig  struct {
 			Server string `json:"server"`
 		} `json:"clientConfig"`
 	}
@@ -134,10 +161,17 @@ func runShareCommand(args []string) error {
 	}()
 
 	urlStr := "https://" + created.App.Domains[0]
+	modeLabel := "ephemeral"
+	if anonMode {
+		modeLabel = "anonymous quick share"
+	}
 	fmt.Println("┌──────────────────────────────────────────────────────────")
-	fmt.Printf("│  TunnelGate Quick Share (ephemeral)\n")
+	fmt.Printf("│  TunnelGate Quick Share (%s)\n", modeLabel)
 	fmt.Printf("│  Public URL : %s\n", urlStr)
 	fmt.Printf("│  Target     : %s\n", target)
+	if anonMode && created.MaxTTLMinutes > 0 {
+		fmt.Printf("│  Max life   : %d min (sign in for persistent URLs/ports)\n", created.MaxTTLMinutes)
+	}
 	if len(access) > 0 {
 		fmt.Printf("│  Access Gate: enabled\n")
 	}
