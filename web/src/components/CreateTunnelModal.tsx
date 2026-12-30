@@ -113,7 +113,7 @@ export function CreateTunnelModal({ defaultDomain, username, isAdmin, onClose, o
         {!result ? (
           <form onSubmit={submit} className="p-5 space-y-4">
             <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1.5">Service name</label>
+              <label className="block text-xs font-medium text-slate-700 mb-1.5">Tunnel name</label>
               <input
                 required
                 value={name}
@@ -127,7 +127,7 @@ export function CreateTunnelModal({ defaultDomain, username, isAdmin, onClose, o
                 </div>
               ) : ownerSlug && defaultDomain ? (
                 <div className="text-[11px] text-slate-500 mt-1">
-                  Auto URL pattern: <code className="text-slate-700">{ownerSlug}-&lt;service&gt;.{defaultDomain}</code> (unique per user, wildcard-TLS safe)
+                  Auto URL pattern: <code className="text-slate-700">{ownerSlug}-&lt;name&gt;.{defaultDomain}</code> (unique per user, wildcard-TLS safe)
                 </div>
               ) : null}
             </div>
@@ -204,7 +204,7 @@ export function CreateTunnelModal({ defaultDomain, username, isAdmin, onClose, o
             )}
 
             <p className="text-xs text-slate-500">
-              Prefer HTTPS or zero-port TLS routes on <code className="text-slate-700">:443</code> before allocating raw TCP/UDP ports. For custom domains, add DNS-only <code className="text-slate-700">A</code> and <code className="text-slate-700">AAAA</code> records (dual-stack).
+              Prefer HTTPS or zero-port TLS routes on <code className="text-slate-700">:443</code> before allocating TCP/UDP ports. For custom domains, add DNS-only <code className="text-slate-700">A</code> and <code className="text-slate-700">AAAA</code> records (dual-stack).
             </p>
 
             {error && (

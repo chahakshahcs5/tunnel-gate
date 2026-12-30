@@ -177,7 +177,7 @@ export function AdminView({ currentUserId }: { currentUserId?: string }) {
       } else if (inviteMaxApps.trim() !== '') {
         const parsedApps = Number(inviteMaxApps)
         if (!Number.isFinite(parsedApps) || parsedApps < 0 || parsedApps > 1000) {
-          setError('Max services must be between 0 and 1000')
+          setError('Max tunnels must be between 0 and 1000')
           return
         }
         payload.maxApps = Math.floor(parsedApps)
@@ -185,7 +185,7 @@ export function AdminView({ currentUserId }: { currentUserId?: string }) {
       if (inviteMaxPorts.trim() !== '') {
         const parsed = Number(inviteMaxPorts)
         if (!Number.isFinite(parsed) || parsed < 0 || parsed > 10000) {
-          setError('Max raw ports must be between 0 and 10000')
+          setError('Max TCP/UDP ports must be between 0 and 10000')
           return
         }
         payload.maxPorts = Math.floor(parsed)
@@ -291,8 +291,8 @@ export function AdminView({ currentUserId }: { currentUserId?: string }) {
                 (1/IP · {settings.anonMaxGlobal ?? 20} max · {settings.anonMaxTtlMinutes ?? 120}m TTL)
               </span>
             </label>
-            <div>Default tunnels (services): <span className="font-mono text-slate-900 font-semibold">{settings.defaultMaxApps < 0 ? '∞' : settings.defaultMaxApps}</span></div>
-            <div>Default raw TCP/UDP ports: <span className="font-mono text-slate-900 font-semibold">{settings.defaultMaxPorts}</span></div>
+            <div>Default tunnels: <span className="font-mono text-slate-900 font-semibold">{settings.defaultMaxApps < 0 ? '∞' : settings.defaultMaxApps}</span></div>
+            <div>Default TCP/UDP ports: <span className="font-mono text-slate-900 font-semibold">{settings.defaultMaxPorts}</span></div>
             <div>Default custom domains: <span className="font-mono text-slate-900 font-semibold">{settings.defaultMaxCustomDomains}</span></div>
           </div>
         </div>
@@ -313,7 +313,7 @@ export function AdminView({ currentUserId }: { currentUserId?: string }) {
                     {u.disabled && <span className="px-1.5 py-0.5 rounded text-[10px] bg-red-50 text-red-700 border border-red-200">disabled</span>}
                   </div>
                   <div className="text-slate-500 font-mono">
-                    tunnels {u.appsUsed ?? 0}/{u.maxApps < 0 ? '∞' : u.maxApps} · raw ports {u.portsUsed ?? 0}/{u.maxPorts} · custom domains {u.maxCustomDomains}
+                    tunnels {u.appsUsed ?? 0}/{u.maxApps < 0 ? '∞' : u.maxApps} · tcp/udp ports {u.portsUsed ?? 0}/{u.maxPorts} · custom domains {u.maxCustomDomains}
                   </div>
                 </div>
                 {currentUserId && u.id === currentUserId ? (
@@ -408,7 +408,7 @@ export function AdminView({ currentUserId }: { currentUserId?: string }) {
             <div className="grid sm:grid-cols-12 gap-2.5 items-end">
               <label className="sm:col-span-5 block space-y-1">
                 <span className="flex items-center justify-between gap-2 text-[11px] font-medium text-slate-600">
-                  <span>Max services (tunnels)</span>
+                  <span>Max tunnels</span>
                   <span className="inline-flex items-center gap-1 text-[10px] font-normal text-slate-500 cursor-pointer">
                     <input
                       type="checkbox"
@@ -426,20 +426,20 @@ export function AdminView({ currentUserId }: { currentUserId?: string }) {
                   value={inviteUnlimitedApps ? '' : inviteMaxApps}
                   onChange={e => setInviteMaxApps(e.target.value)}
                   placeholder={inviteUnlimitedApps ? 'Unlimited (∞)' : `Default (${settings?.defaultMaxApps !== undefined && settings.defaultMaxApps < 0 ? '∞' : (settings?.defaultMaxApps ?? 3)})`}
-                  title="How many tunnels/services a user can create (check Unlimited for ∞)"
+                  title="Named endpoints with free HTTPS URL and :443 TLS routes (check Unlimited for ∞)"
                   className="w-full rounded-lg bg-white border border-slate-300 px-2.5 py-1.5 text-xs font-mono text-slate-900 placeholder-slate-400 disabled:opacity-50 focus:outline-none focus:border-emerald-600"
                 />
               </label>
               <label className="sm:col-span-4 block space-y-1">
-                <span className="block text-[11px] font-medium text-slate-600">Max raw TCP/UDP ports</span>
+                <span className="block text-[11px] font-medium text-slate-600">Max TCP/UDP ports</span>
                 <input
                   type="number"
                   min={0}
                   max={10000}
                   value={inviteMaxPorts}
                   onChange={e => setInviteMaxPorts(e.target.value)}
-                  placeholder={`Default (${settings?.defaultMaxPorts ?? 3}) · 0 = TLS only`}
-                  title="Leave blank for gateway default, or set 0 for HTTPS/TLS-only"
+                  placeholder={`Default (${settings?.defaultMaxPorts ?? 3}) · 0 = HTTPS/TLS only`}
+                  title="Optional extra public ports (0 = HTTPS/TLS only — enough for most apps)"
                   className="w-full rounded-lg bg-white border border-slate-300 px-2.5 py-1.5 text-xs font-mono text-slate-900 placeholder-slate-400 focus:outline-none focus:border-emerald-600"
                 />
               </label>
@@ -557,10 +557,10 @@ export function AdminView({ currentUserId }: { currentUserId?: string }) {
                             : 'bg-slate-100 text-slate-600 border border-slate-200'
                         }`}>
                           {inv.maxApps === undefined
-                            ? `${settings?.defaultMaxApps !== undefined && settings.defaultMaxApps < 0 ? '∞' : (settings?.defaultMaxApps ?? 3)} services (def)`
+                            ? `${settings?.defaultMaxApps !== undefined && settings.defaultMaxApps < 0 ? '∞' : (settings?.defaultMaxApps ?? 3)} tunnels (def)`
                             : inv.maxApps < 0
-                              ? '∞ services'
-                              : `${inv.maxApps} service${inv.maxApps === 1 ? '' : 's'}`}
+                              ? '∞ tunnels'
+                              : `${inv.maxApps} tunnel${inv.maxApps === 1 ? '' : 's'}`}
                         </span>
                         <span className={`px-1.5 py-0.5 rounded-full text-[10px] font-mono font-medium ${
                           inv.maxPorts === 0
@@ -568,10 +568,10 @@ export function AdminView({ currentUserId }: { currentUserId?: string }) {
                             : 'bg-slate-100 text-slate-600 border border-slate-200'
                         }`}>
                           {inv.maxPorts === undefined
-                            ? `${settings?.defaultMaxPorts ?? 3} raw ports (def)`
+                            ? `${settings?.defaultMaxPorts ?? 3} ports (def)`
                             : inv.maxPorts === 0
-                              ? '0 raw ports (TLS only)'
-                              : `${inv.maxPorts} raw port${inv.maxPorts === 1 ? '' : 's'}`}
+                              ? '0 ports (HTTPS/TLS only)'
+                              : `${inv.maxPorts} port${inv.maxPorts === 1 ? '' : 's'}`}
                         </span>
                       </div>
                       <div className="font-mono text-[10px] text-slate-400">

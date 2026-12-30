@@ -148,10 +148,10 @@ curl -sS -X POST ${base}/api/apps \\
 # 2. Quick ephemeral HTTPS demo (auto-deletes on Ctrl+C)
 tunnel-client share 3000 --server ${base} --token tg_pat_...
 
-# 3. Prefer port 443 TLS SNI+ALPN over raw ports (passthrough = E2E encrypted)
+# 3. Prefer port 443 TLS SNI+ALPN over TCP/UDP ports (passthrough = E2E encrypted)
 ssh -o ProxyCommand="tunnel-client connect --host ssh-app.${appDom} --alpn tg-tcp" user@ssh-app.${appDom}
 
-# 4. Last resort only: auto-assign a non-standard raw TCP/UDP port
+# 4. Last resort only: auto-assign a non-standard TCP/UDP port
 curl -sS -X POST ${base}/api/me/ports \\
   -H "X-Tunnel-App: <app-id>" \\
   -H "Authorization: Bearer <app-secret>" \\

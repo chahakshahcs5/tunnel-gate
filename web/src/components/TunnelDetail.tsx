@@ -143,7 +143,7 @@ export function TunnelDetail({ app, session, isAdmin, onBack, onChanged }: Props
             <div className="font-semibold">Latest upstream error ({formatTime(session.lastErrorAt || 0)})</div>
             <div className="font-mono mt-1 break-all">{session.lastError}</div>
             {session.lastError.includes('malformed HTTP status') && (
-              <div className="mt-1 text-amber-800">Hint: your local target sent non-HTTP bytes to an HTTPS route. Use a TLS route on :443 or a raw TCP port instead.</div>
+              <div className="mt-1 text-amber-800">Hint: your local target sent non-HTTP bytes to an HTTPS route. Use a TLS route on :443 or a TCP/UDP port instead.</div>
             )}
             {session.lastError.includes('EOF') && (
               <div className="mt-1 text-amber-800">Hint: make sure your local service is running on the target port in tunnel-client.json.</div>
@@ -228,7 +228,7 @@ export function TunnelDetail({ app, session, isAdmin, onBack, onChanged }: Props
 
         <div className="rounded-2xl bg-white border border-slate-200 p-5 space-y-4 shadow-xs">
           <div className="flex items-center justify-between gap-2">
-            <h3 className="text-sm font-semibold text-slate-900">Raw TCP / UDP Ports</h3>
+            <h3 className="text-sm font-semibold text-slate-900">TCP/UDP Ports</h3>
             <div className="flex gap-2">
               <button
                 type="button"
