@@ -186,6 +186,13 @@ func (s *Server) handleMe(w http.ResponseWriter, _ *http.Request, app App) {
 	s.mu.RLock()
 	cur := s.apps[app.ID]
 	as := s.sessions[app.ID]
+	var usedTCP, usedUDP []PortRange
+	if cur.AllowSelfPorts {
+		for _, a := range s.apps {
+			usedTCP = append(usedTCP, a.TCPPorts...)
+			usedUDP = append(usedUDP, a.UDPPorts...)
+		}
+	}
 	s.mu.RUnlock()
 	cur.SecretHash = ""
 	var sv *sessionView
@@ -193,7 +200,7 @@ func (s *Server) handleMe(w http.ResponseWriter, _ *http.Request, app App) {
 		v := as.view(now)
 		sv = &v
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"app":              cur,
 		"online":           as != nil,
 		"session":          sv,
@@ -202,7 +209,17 @@ func (s *Server) handleMe(w http.ResponseWriter, _ *http.Request, app App) {
 		"firewallTcpPorts": formatPortRanges(s.fwTCP),
 		"firewallUdpPorts": formatPortRanges(s.fwUDP),
 		"warnings":         s.firewallWarnings(cur.TCPPorts, cur.UDPPorts),
-	})
+	}
+	if cur.AllowSelfPorts {
+		freeTCP := subtractRanges(s.fwTCP, usedTCP)
+		freeUDP := subtractRanges(s.fwUDP, usedUDP)
+		resp["maxSelfPorts"] = effectiveMaxSelfPorts(cur)
+		resp["freeTcpPorts"] = formatPortRanges(freeTCP)
+		resp["freeUdpPorts"] = formatPortRanges(freeUDP)
+		resp["suggestedTcpPort"] = firstPort(freeTCP)
+		resp["suggestedUdpPort"] = firstPort(freeUDP)
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleMeConfig(w http.ResponseWriter, _ *http.Request, app App) {
@@ -218,6 +235,142 @@ func (s *Server) handleMeEvents(w http.ResponseWriter, r *http.Request, app App)
 	}
 	events := s.audit.query(app.ID, strings.TrimSpace(r.URL.Query().Get("action")), limit)
 	writeJSON(w, http.StatusOK, map[string]any{"events": events})
+}
+
+func (s *Server) handleMePatch(w http.ResponseWriter, r *http.Request, app App) {
+	var in struct {
+		Name     *string  `json:"name"`
+		Domains  []string `json:"domains"`
+		TCPPorts []string `json:"tcpPorts"`
+		UDPPorts []string `json:"udpPorts"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&in); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	if in.Domains != nil && !app.AllowSelfDomains {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "self-service domain updates are disabled for this app"})
+		return
+	}
+	if (in.TCPPorts != nil || in.UDPPorts != nil) && !app.AllowSelfPorts {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "self-service port updates are disabled for this app"})
+		return
+	}
+
+	s.mu.Lock()
+	cur, ok := s.apps[app.ID]
+	if !ok {
+		s.mu.Unlock()
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "app not found"})
+		return
+	}
+	if in.Name != nil && strings.TrimSpace(*in.Name) != "" {
+		cur.Name = strings.TrimSpace(*in.Name)
+	}
+	if in.Domains != nil {
+		domains, err := normalizeDomains(in.Domains, s.reservedHost)
+		if err != nil {
+			s.mu.Unlock()
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		cur.Domains = domains
+	}
+	if in.TCPPorts != nil {
+		tcpPorts, err := parsePortSpecs(in.TCPPorts)
+		if err != nil {
+			s.mu.Unlock()
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "tcpPorts: " + err.Error()})
+			return
+		}
+		if len(tcpPorts) > 0 && len(s.fwTCP) == 0 {
+			s.mu.Unlock()
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "no firewallTcpPorts pool is configured on this gateway"})
+			return
+		}
+		if outside := subtractRanges(tcpPorts, s.fwTCP); len(outside) > 0 {
+			s.mu.Unlock()
+			writeJSON(w, http.StatusBadRequest, map[string]any{
+				"error": fmt.Sprintf("tcp port(s) %s outside allowed firewallTcpPorts (%s)",
+					strings.Join(formatPortRanges(outside), ","), strings.Join(formatPortRanges(s.fwTCP), ",")),
+			})
+			return
+		}
+		cur.TCPPorts = mergeRanges(tcpPorts)
+	}
+	if in.UDPPorts != nil {
+		udpPorts, err := parsePortSpecs(in.UDPPorts)
+		if err != nil {
+			s.mu.Unlock()
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "udpPorts: " + err.Error()})
+			return
+		}
+		if len(udpPorts) > 0 && len(s.fwUDP) == 0 {
+			s.mu.Unlock()
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "no firewallUdpPorts pool is configured on this gateway"})
+			return
+		}
+		if outside := subtractRanges(udpPorts, s.fwUDP); len(outside) > 0 {
+			s.mu.Unlock()
+			writeJSON(w, http.StatusBadRequest, map[string]any{
+				"error": fmt.Sprintf("udp port(s) %s outside allowed firewallUdpPorts (%s)",
+					strings.Join(formatPortRanges(outside), ","), strings.Join(formatPortRanges(s.fwUDP), ",")),
+			})
+			return
+		}
+		cur.UDPPorts = mergeRanges(udpPorts)
+	}
+	if in.TCPPorts != nil || in.UDPPorts != nil {
+		limit := effectiveMaxSelfPorts(cur)
+		total := countPorts(cur.TCPPorts) + countPorts(cur.UDPPorts)
+		if total > limit {
+			s.mu.Unlock()
+			writeJSON(w, http.StatusBadRequest, map[string]any{
+				"error": fmt.Sprintf("requested %d total ports exceeds maxSelfPorts limit (%d)", total, limit),
+			})
+			return
+		}
+	}
+	if err := s.checkConflictsLocked(app.ID, cur.Domains, cur.TCPPorts, cur.UDPPorts); err != nil {
+		s.mu.Unlock()
+		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
+		return
+	}
+	cur.UpdatedAt = time.Now().Unix()
+	s.apps[app.ID] = cur
+	saveErr := s.saveLocked()
+	v := s.appViewLocked(cur)
+	s.mu.Unlock()
+	if saveErr != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": saveErr.Error()})
+		return
+	}
+	s.audit.record(AuditEvent{
+		Action:  "app.self_update",
+		Actor:   "app:" + app.ID,
+		AppID:   cur.ID,
+		AppName: cur.Name,
+		Remote:  clientIP(r),
+		Detail:  fmt.Sprintf("domains=%v tcp=%v udp=%v", cur.Domains, formatPortRanges(cur.TCPPorts), formatPortRanges(cur.UDPPorts)),
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"app": v})
+}
+
+func effectiveMaxSelfPorts(app App) int {
+	if app.MaxSelfPorts > 0 {
+		return app.MaxSelfPorts
+	}
+	return 16
+}
+
+func countPorts(rs []PortRange) int {
+	total := 0
+	for _, r := range mergeRanges(rs) {
+		if r.End >= r.Start && r.Start > 0 {
+			total += r.End - r.Start + 1
+		}
+	}
+	return total
 }
 
 func (s *Server) handleMeDomains(w http.ResponseWriter, r *http.Request, app App) {

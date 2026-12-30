@@ -189,4 +189,48 @@ func TestDocsInfoSelfServiceRotateAndAuditIsolation(t *testing.T) {
 	if r := do("GET", "/api/me", "", authA2); r.Code != http.StatusOK {
 		t.Fatalf("app-a should remain intact after app-b unregisters, got %d", r.Code)
 	}
+
+	// Self-service port updates via PATCH /api/me.
+	authA2JSON := map[string]string{"X-Tunnel-App": createdA.App.ID, "Authorization": "Bearer " + rot.Secret, "Content-Type": "application/json"}
+	// app-a does not have allowSelfPorts -> 403.
+	if r := do("PATCH", "/api/me", `{"tcpPorts":["20000"]}`, authA2JSON); r.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on PATCH /api/me tcpPorts without allowSelfPorts, got %d", r.Code)
+	}
+	// Enable allowSelfPorts with maxSelfPorts=3 on app-c.
+	recC := do("POST", "/api/apps", `{"name":"app-c","domains":["c.example.com"],"allowSelfPorts":true,"maxSelfPorts":3}`, admin)
+	if recC.Code != http.StatusCreated {
+		t.Fatalf("create app-c: %d %s", recC.Code, recC.Body.String())
+	}
+	var createdC struct {
+		App    appView `json:"app"`
+		Secret string  `json:"secret"`
+	}
+	_ = json.Unmarshal(recC.Body.Bytes(), &createdC)
+	authC := map[string]string{"X-Tunnel-App": createdC.App.ID, "Authorization": "Bearer " + createdC.Secret, "Content-Type": "application/json"}
+
+	// /api/me reveals free/suggested ports when allowSelfPorts=true (without leaking app-a name).
+	rMeC := do("GET", "/api/me", "", authC)
+	if rMeC.Code != http.StatusOK || !strings.Contains(rMeC.Body.String(), `"suggestedTcpPort":15402`) || strings.Contains(rMeC.Body.String(), "app-a") {
+		t.Fatalf("unexpected /api/me for app-c: %d %s", rMeC.Code, rMeC.Body.String())
+	}
+	// Reject out-of-pool port 3000.
+	if r := do("PATCH", "/api/me", `{"tcpPorts":["3000"]}`, authC); r.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for out-of-pool port 3000, got %d: %s", r.Code, r.Body.String())
+	}
+	// Reject exceeding maxSelfPorts (4 > 3).
+	if r := do("PATCH", "/api/me", `{"tcpPorts":["20000-20003"]}`, authC); r.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 exceeding maxSelfPorts, got %d: %s", r.Code, r.Body.String())
+	}
+	// Reject overlapping app-a port 15400.
+	if r := do("PATCH", "/api/me", `{"tcpPorts":["15400"]}`, authC); r.Code != http.StatusConflict {
+		t.Fatalf("expected 409 conflict on app-a port 15400, got %d: %s", r.Code, r.Body.String())
+	}
+	// Succeed with valid in-pool ports within cap (2 TCP + 1 UDP = 3).
+	if r := do("PATCH", "/api/me", `{"tcpPorts":["20000-20001"],"udpPorts":["20500"]}`, authC); r.Code != http.StatusOK {
+		t.Fatalf("expected 200 on valid PATCH /api/me ports, got %d: %s", r.Code, r.Body.String())
+	}
+	// Domains still blocked because allowSelfDomains is false on app-c.
+	if r := do("PATCH", "/api/me", `{"domains":["evil.example.com"]}`, authC); r.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on PATCH /api/me domains without allowSelfDomains, got %d", r.Code)
+	}
 }

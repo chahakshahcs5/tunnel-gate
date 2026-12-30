@@ -61,6 +61,8 @@ type App struct {
 	UDPPorts         []PortRange `json:"udpPorts,omitempty"`
 	Disabled         bool        `json:"disabled,omitempty"`
 	AllowSelfDomains bool        `json:"allowSelfDomains,omitempty"`
+	AllowSelfPorts   bool        `json:"allowSelfPorts,omitempty"`
+	MaxSelfPorts     int         `json:"maxSelfPorts,omitempty"`
 	CreatedAt        int64       `json:"createdAt"`
 	UpdatedAt        int64       `json:"updatedAt"`
 }
@@ -319,6 +321,7 @@ func (s *Server) controlRoutes() http.Handler {
 	mux.HandleFunc("GET /api/me", s.requireApp(s.handleMe))
 	mux.HandleFunc("GET /api/me/config", s.requireApp(s.handleMeConfig))
 	mux.HandleFunc("GET /api/me/events", s.requireApp(s.handleMeEvents))
+	mux.HandleFunc("PATCH /api/me", s.requireApp(s.handleMePatch))
 	mux.HandleFunc("PATCH /api/me/domains", s.requireApp(s.handleMeDomains))
 	mux.HandleFunc("DELETE /api/me", s.requireApp(s.handleMeDelete))
 
@@ -736,6 +739,8 @@ type appInput struct {
 	UDPPorts         []string `json:"udpPorts"`
 	Disabled         *bool    `json:"disabled"`
 	AllowSelfDomains *bool    `json:"allowSelfDomains"`
+	AllowSelfPorts   *bool    `json:"allowSelfPorts"`
+	MaxSelfPorts     *int     `json:"maxSelfPorts"`
 }
 
 type appView struct {
@@ -816,6 +821,10 @@ func (s *Server) handleCreateApp(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ts := time.Now().Unix()
+	maxSelf := 0
+	if in.MaxSelfPorts != nil && *in.MaxSelfPorts > 0 {
+		maxSelf = *in.MaxSelfPorts
+	}
 	app := App{
 		ID:               id,
 		Name:             name,
@@ -824,6 +833,8 @@ func (s *Server) handleCreateApp(w http.ResponseWriter, r *http.Request) {
 		TCPPorts:         tcpPorts,
 		UDPPorts:         udpPorts,
 		AllowSelfDomains: in.AllowSelfDomains != nil && *in.AllowSelfDomains,
+		AllowSelfPorts:   in.AllowSelfPorts != nil && *in.AllowSelfPorts,
+		MaxSelfPorts:     maxSelf,
 		CreatedAt:        ts,
 		UpdatedAt:        ts,
 	}
@@ -906,6 +917,17 @@ func (s *Server) handleUpdateApp(w http.ResponseWriter, r *http.Request) {
 	}
 	if in.AllowSelfDomains != nil {
 		app.AllowSelfDomains = *in.AllowSelfDomains
+	}
+	if in.AllowSelfPorts != nil {
+		app.AllowSelfPorts = *in.AllowSelfPorts
+	}
+	if in.MaxSelfPorts != nil {
+		if *in.MaxSelfPorts < 0 {
+			s.mu.Unlock()
+			writeJSON(w, 400, map[string]any{"error": "maxSelfPorts must be >= 0"})
+			return
+		}
+		app.MaxSelfPorts = *in.MaxSelfPorts
 	}
 	if err := s.checkConflictsLocked(id, app.Domains, app.TCPPorts, app.UDPPorts); err != nil {
 		s.mu.Unlock()

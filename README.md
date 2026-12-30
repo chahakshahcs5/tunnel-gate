@@ -34,7 +34,8 @@ Internet
 - `GET /tls-ask?domain=<host>` — loopback-only Caddy `on_demand_tls` gate
 
 ### Client self-service (`X-Tunnel-App` + `Authorization: Bearer <app-secret>`)
-- `GET /api/me` — own app config, live session stats, gateway firewall pool, warnings
+- `GET /api/me` — own app config, live session stats, gateway firewall pool, warnings (plus free/suggested ports when `allowSelfPorts: true`)
+- `PATCH /api/me` — self-update `name`, `domains` (requires `allowSelfDomains: true`), and in-pool `tcpPorts`/`udpPorts` (requires `allowSelfPorts: true`, capped by `maxSelfPorts`, default `16`)
 - `GET /api/me/config` — ready-to-save `tunnel-client.json` template (secret redacted)
 - `GET /api/me/events?limit=50` — caller's own recent audit/error events
 - `PATCH /api/me/domains` — update own domains (only if admin enabled `allowSelfDomains: true`)

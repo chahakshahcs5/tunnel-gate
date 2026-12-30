@@ -78,6 +78,7 @@ Expose local HTTP/HTTPS/WebSocket apps, raw TCP services, and UDP ports without 
 - GET /api/me          -> own config, live session stats, gateway firewall ranges
 - GET /api/me/config   -> tunnel-client.json template (secret redacted)
 - GET /api/me/events   -> own recent audit/error events (?limit=50)
+- PATCH /api/me         -> update own name, domains (if allowSelfDomains), and in-pool tcpPorts/udpPorts (if allowSelfPorts, capped by maxSelfPorts default 16)
 - PATCH /api/me/domains -> update own domains (only if admin set allowSelfDomains: true)
 - DELETE /api/me        -> unregister yourself (deletes app, drops session, frees domains/ports)
 
@@ -88,7 +89,7 @@ Expose local HTTP/HTTPS/WebSocket apps, raw TCP services, and UDP ports without 
 - GET /api/apps                  -> list registered apps
 - POST /api/apps                 -> create app (returns secret once + clientConfig + warnings)
 - GET /api/apps/{id}             -> get app details
-- PATCH /api/apps/{id}           -> update name, domains, tcpPorts, udpPorts, disabled, allowSelfDomains
+- PATCH /api/apps/{id}           -> update name, domains, tcpPorts, udpPorts, disabled, allowSelfDomains, allowSelfPorts, maxSelfPorts
 - DELETE /api/apps/{id}          -> delete app and drop live session
 - POST /api/apps/{id}/rotate-secret -> rotate secret, drop old session, return new secret once
 - POST /api/apps/{id}/disconnect -> drop live session without deleting/disabling
@@ -145,6 +146,8 @@ func (s *Server) handleOpenAPI(w http.ResponseWriter, _ *http.Request) {
 						"udpPorts":         map[string]any{"type": "array", "items": map[string]any{"type": "string", "example": "22000-22005"}},
 						"disabled":         map[string]any{"type": "boolean"},
 						"allowSelfDomains": map[string]any{"type": "boolean"},
+						"allowSelfPorts":   map[string]any{"type": "boolean"},
+						"maxSelfPorts":     map[string]any{"type": "integer", "description": "Max total TCP+UDP ports allowed via PATCH /api/me (default 16)"},
 					},
 				},
 			},
@@ -158,7 +161,8 @@ func (s *Server) handleOpenAPI(w http.ResponseWriter, _ *http.Request) {
 			"/api/audit":      map[string]any{"get": map[string]any{"summary": "Filtered audit log", "security": []any{map[string]any{"AdminBearer": []any{}}}}},
 			"/metrics":        map[string]any{"get": map[string]any{"summary": "Prometheus metrics", "security": []any{map[string]any{"AdminBearer": []any{}}}}},
 			"/api/me": map[string]any{
-				"get":    map[string]any{"summary": "Caller app config, live session stats, and firewall ranges", "security": []any{map[string]any{"AppID": []any{}, "AppSecret": []any{}}}},
+				"get":    map[string]any{"summary": "Caller app config, live session stats, and firewall ranges (plus free ports if allowSelfPorts)", "security": []any{map[string]any{"AppID": []any{}, "AppSecret": []any{}}}},
+				"patch":  map[string]any{"summary": "Self-update name, domains (allowSelfDomains), or in-pool tcpPorts/udpPorts (allowSelfPorts, maxSelfPorts cap)", "security": []any{map[string]any{"AppID": []any{}, "AppSecret": []any{}}}},
 				"delete": map[string]any{"summary": "Unregister caller app, drop live session, and free domains/ports", "security": []any{map[string]any{"AppID": []any{}, "AppSecret": []any{}}}},
 			},
 			"/api/me/config":  map[string]any{"get": map[string]any{"summary": "Caller tunnel-client.json template (secret redacted)", "security": []any{map[string]any{"AppID": []any{}, "AppSecret": []any{}}}}},
