@@ -270,10 +270,11 @@ func (s *Server) handleMeEvents(w http.ResponseWriter, r *http.Request, app App)
 
 func (s *Server) handleMePatch(w http.ResponseWriter, r *http.Request, app App) {
 	var in struct {
-		Name     *string  `json:"name"`
-		Domains  []string `json:"domains"`
-		TCPPorts []string `json:"tcpPorts"`
-		UDPPorts []string `json:"udpPorts"`
+		Name     *string   `json:"name"`
+		Domains  []string  `json:"domains"`
+		TCPPorts []string  `json:"tcpPorts"`
+		UDPPorts []string  `json:"udpPorts"`
+		TLSRules []TLSRule `json:"tlsRoutes"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&in); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
@@ -384,6 +385,40 @@ func (s *Server) handleMePatch(w http.ResponseWriter, r *http.Request, app App) 
 			return
 		}
 	}
+	if in.TLSRules != nil {
+		rules, rerr := normalizeTLSRules(in.TLSRules)
+		if rerr != nil {
+			s.mu.Unlock()
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": rerr.Error()})
+			return
+		}
+		for _, rule := range rules {
+			if !domainListAllows(cur.Domains, rule.Domain) {
+				s.mu.Unlock()
+				writeJSON(w, http.StatusBadRequest, map[string]any{
+					"error": fmt.Sprintf("tlsRoutes domain %q must be covered by app domains", rule.Domain),
+				})
+				return
+			}
+		}
+		for oid, other := range s.apps {
+			if oid == app.ID {
+				continue
+			}
+			for _, nr := range rules {
+				for _, or := range other.TLSRules {
+					if strings.EqualFold(nr.Domain, or.Domain) && strings.EqualFold(nr.ALPN, or.ALPN) {
+						s.mu.Unlock()
+						writeJSON(w, http.StatusConflict, map[string]any{
+							"error": fmt.Sprintf("tls route %s (alpn=%s) is already assigned to %s", nr.Domain, nr.ALPN, other.Name),
+						})
+						return
+					}
+				}
+			}
+		}
+		cur.TLSRules = rules
+	}
 	if err := s.checkConflictsLocked(app.ID, cur.Domains, cur.TCPPorts, cur.UDPPorts); err != nil {
 		s.mu.Unlock()
 		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
@@ -404,7 +439,7 @@ func (s *Server) handleMePatch(w http.ResponseWriter, r *http.Request, app App) 
 		AppID:   cur.ID,
 		AppName: cur.Name,
 		Remote:  clientIP(r),
-		Detail:  fmt.Sprintf("domains=%v tcp=%v udp=%v", cur.Domains, formatPortRanges(cur.TCPPorts), formatPortRanges(cur.UDPPorts)),
+		Detail:  fmt.Sprintf("domains=%v tcp=%v udp=%v tls=%d", cur.Domains, formatPortRanges(cur.TCPPorts), formatPortRanges(cur.UDPPorts), len(cur.TLSRules)),
 	})
 	writeJSON(w, http.StatusOK, map[string]any{"app": v})
 }

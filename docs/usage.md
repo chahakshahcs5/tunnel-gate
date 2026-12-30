@@ -98,6 +98,20 @@ curl -sS -X PATCH https://tunnel.example.com/api/apps/<app-id> \
 ```
 `tunnel-client` picks up the edit automatically within 2 seconds.
 
+Clients can also manage their own authorized TLS routes through the app-scoped
+self-service endpoint (no gateway admin token required):
+
+```bash
+curl -sS -X PATCH https://tunnel.example.com/api/me \
+  -H "X-Tunnel-App: <app-id>" \
+  -H "Authorization: Bearer <app-secret>" \
+  -H "Content-Type: application/json" \
+  -d '{"tlsRoutes":[{"domain":"my-db.example.com","alpn":"postgresql","mode":"terminate"}]}'
+```
+
+The route list is replaced atomically and validated against the app's domains,
+reserved HTTP ALPNs and cross-app conflicts.
+
 ### 4.3 Connect from clients
 
 **PostgreSQL 17+ (native — zero wrapper, zero random port):**
