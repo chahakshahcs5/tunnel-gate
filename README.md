@@ -1,21 +1,160 @@
-# TunnelGate (`tunnel-gate`)
+# TunnelGate
 
-Standalone, pure-Go multi-domain reverse tunnel gateway (HTTP, HTTPS, WebSockets, TLS SNI+ALPN on `:443`, raw TCP, and UDP) built on `WebSocket + yamux` and paired with Caddy for automatic wildcard and on-demand Let's Encrypt TLS.
+Self-hosted, pure-Go multi-domain reverse tunnel gateway (`HTTP`/`HTTPS`/WebSockets, zero-port TLS SNI+ALPN on `:443`, TCP, and UDP) with an embedded React Web UI, SQLite storage, and automatic Caddy Let's Encrypt TLS.
 
-Includes a crisp light-theme **embedded Web UI** (React + Tailwind compiled into the Go binary), **SQLite** state storage with automatic `apps.json` migration, **bcrypt** user accounts with invite-only signup, **personal API tokens** (`tg_pat_...`), per-user quotas, separate gateway vs. default app domains (`-default-domain`), **zero-port TLS SNI+ALPN multiplexing on `:443`**, **dual-stack IPv4 + IPv6**, and **dynamic random non-standardized port leasing** (`10000-32767`).
+Expose local apps, databases, SSH, and TCP/UDP services behind NAT or firewalls outbound via `tunnel-client` — no open home router ports, no third-party tunnel SaaS, and no manual Caddy reloads.
 
-Register any app from the Web UI or API, get an isolated `appId` + `secret`, and expose its domains and ports outbound via `tunnel-client` — no inbound home ports, no third-party tunnel SaaS, and zero manual Caddy edits when adding new domains.
+---
+
+## Key Features
+
+- **One-command quick tunnels:** `tunnel-client --3000` (anonymous mode when enabled by admin) or `tunnel-client share 3000 --token tg_pat_...` with auto-cleanup on `Ctrl+C`.
+- **Zero-port `:443` multiplexing:** Share port `443` across unlimited HTTPS apps **and** TLS-capable services (PostgreSQL 17+, Redis TLS, SSH/legacy DBs via `tunnel-client connect`).
+- **Dual-stack IPv4 + IPv6:** Raw TCP/UDP listeners bind `:port` for both IPv4 (`A`) and IPv6 (`AAAA`).
+- **Multi-user Web UI (Light & Dark):** SQLite-backed accounts (`bcrypt`), invite-only signup with per-invite quotas (**Tunnels**, **TCP/UDP Ports**, **Custom Domains**), personal API tokens (`tg_pat_...`), searchable/paginated Audit Log, and styled modals.
+- **Unique default domains:** Auto-assigns `<owner>-<name>.<defaultDomain>` (single-level wildcard-TLS safe, RFC 1035 ≤ 63 chars) so multiple users can use the same name without colliding.
+- **Per-tunnel Access Gate & Offline page:** Optional IP/CIDR allowlist, Basic Auth, or access token, plus an auto-retrying light/dark **Tunnel Offline** page for browsers.
+- **LLM & automation ready:** Live `/llms.txt` (alias `/docs`) and OpenAPI 3.1 `/openapi.json` endpoints.
+
+---
 
 ## Documentation
 
-- **[Architecture](docs/architecture.md)** — dual-stack IPv4/IPv6 Mermaid topology, TLS SNI+ALPN sequence diagram, wire protocol, security model
-- **[Usage Guide](docs/usage.md)** — step-by-step setup, HTTP/WS, Postgres 17 `:443`, `tunnel-client connect` (SSH / Postgres `<17` / MySQL), legacy ports, tokens, troubleshooting
-- **[Limitations & Trade-Offs](docs/limitations.md)** — IPv4 vs IPv6, verified OCI Free Tier `/80` limit, STARTTLS vs direct TLS, UDP-over-TCP, backups & operations
-- **Live LLM / Agent Docs:** `GET /llms.txt` (alias `/docs`) and `GET /openapi.json`
+- **[Architecture](docs/architecture.md)** — dual-stack Mermaid topology, TLS SNI+ALPN sequence diagram, wire protocol, security model
+- **[Usage Guide](docs/usage.md)** — step-by-step setup, Postgres 17 `:443`, `tunnel-client connect`, Access Gate, troubleshooting
+- **[Limitations & Trade-Offs](docs/limitations.md)** — IPv4 vs IPv6, OCI Free Tier `/80` limit, STARTTLS vs direct TLS, UDP-over-TCP, backups
+
+---
+
+## Getting Started — Client
+
+### 1. Install `tunnel-client`
+
+**Option A — One-line installer from your gateway (recommended):**  
+Downloads the matching binary from [GitHub Releases](https://github.com/chahakshahcs5/tunnel-gate/releases/latest) and saves your gateway URL automatically so you never have to pass `--server`.
+
+- **Linux / macOS:**
+  ```bash
+  curl -fsSL https://tunnel.example.com/install.sh | sh
+  ```
+- **Windows (PowerShell):**
+  ```powershell
+  irm https://tunnel.example.com/install.ps1 | iex
+  ```
+
+**Option B — Manual download:**  
+Grab the binary for your OS/arch from [Releases](https://github.com/chahakshahcs5/tunnel-gate/releases/latest) and verify against `SHA256SUMS.txt`.
+
+> **Server URL priority order:** `--server` flag → `TUNNELGATE_SERVER` env var → saved config file (`~/.config/tunnel-gate/server`, `~/Library/Application Support/tunnel-gate/server`, or `%APPDATA%\tunnel-gate\server`) → optional build-time `defaultServerURL`.
+
+### 2. Expose a local app
+
+#### Quick anonymous HTTPS tunnel (when enabled by admin)
+```bash
+tunnel-client --3000
+# Equivalents: tunnel-client 3000  |  tunnel-client share 3000
+# Override gateway anytime: tunnel-client --3000 --server https://tunnel.example.com
+```
+- HTTP/HTTPS only on `quick-<hex>.<defaultDomain>`
+- Rate-limited, `1` active tunnel per IP, auto-deletes on `Ctrl+C` (or `15s` after disconnect) and expires after the gateway's max TTL
+
+#### Authenticated quick HTTPS tunnel + Access Gate
+```bash
+tunnel-client share 3000 --token tg_pat_... --name demo
+tunnel-client share 3000 --token tg_pat_... --ip-allow 203.0.113.10/32 --basic-user dev --basic-pass s3cr3t
+```
+*(Or create a `tg_pat_...` personal API token in **Web UI → API & Docs** and set `TUNNELGATE_TOKEN`.)*
+
+#### Persistent tunnel (Web UI or config file)
+1. Sign in to `https://tunnel.example.com` and click **New tunnel**.
+2. Enter a name (e.g. `my-api`) → gets `https://<username>-my-api.<defaultDomain>` automatically.
+3. Download `my-api-tunnel-client.json` (secret is hashed on the server and shown once).
+4. Run:
+   ```bash
+   tunnel-client -config my-api-tunnel-client.json
+   ```
+   `tunnel-client` auto-reloads edits every `2s` (`-reload-interval`).
+
+### 3. Choose the right exposure mode
+
+| Use case | Best mode | Random port needed? |
+| --- | --- | --- |
+| Websites, APIs, WebSockets | **HTTPS on `:443`** | No |
+| PostgreSQL 17+, Redis TLS (`rediss://`), direct TLS | **TLS SNI+ALPN on `:443`** | No |
+| SSH, Postgres `<17`, MySQL, legacy plaintext TCP | **`tunnel-client connect` on `:443`** | No |
+| Raw direct TCP clients, UDP (DNS, games, VoIP) | **Auto-assigned TCP/UDP port** (`10000-32767`) | Yes |
+
+### 4. Zero-port `:443` examples
+
+```bash
+# PostgreSQL 17+ directly (native direct TLS, zero wrapper)
+psql "postgresql://USER:PASS@db-alice.example.com:443/DB?sslmode=require&sslnegotiation=direct"
+
+# OpenSSH over port 443 (works behind strict corporate firewalls)
+ssh -o ProxyCommand="tunnel-client connect --host ssh-alice.example.com --alpn tg-tcp" user@ssh-alice.example.com
+
+# Postgres <17 / MySQL / DBeaver local forward over port 443
+tunnel-client connect --host db-alice.example.com --alpn tg-tcp --listen 127.0.0.1:5432
+```
+
+### 5. Useful client flags
+- `-config <path>` — path to `tunnel-client.json` (default `tunnel-client.json`)
+- `-reload-interval <dur>` — live config reload interval (default `2s`; `0` disables)
+- `-whoami` — print registered config, live session stats, and firewall pool from `/api/me`
+- `-unregister` — call `DELETE /api/me` to remove registration and free domains/ports
+
+---
+
+## Getting Started — Self-Hosting the Server
+
+1. Download `tunnel-gate-linux-amd64` (or `tunnel-gate-linux-arm64`) from [Releases](https://github.com/chahakshahcs5/tunnel-gate/releases/latest).
+2. Create a break-glass admin token file (`chmod 640`):
+   ```bash
+   openssl rand -hex 32 | sudo tee /etc/tunnel-gate/admin_token >/dev/null
+   ```
+3. Point DNS records to your VPS IP (IPv4 `A` **and** IPv6 `AAAA`, DNS-only / unproxied):
+   - `tunnel.example.com` → panel, API, WSS `/connect`, `/install.sh`, `/install.ps1`
+   - `apps.example.com` and `*.apps.example.com` → default wildcard domain for user tunnels
+   - Configure Caddy with DNS-01 wildcard certs for `*.apps.example.com` + On-Demand TLS pointing at `http://127.0.0.1:7501/tls-ask` (with `https_port 8443`, `protocols h1 h2`, and `proxy_protocol` when running `-tls-mux-addr :443`).
+4. Run `tunnel-gate` (as a non-root user with `AmbientCapabilities=CAP_NET_BIND_SERVICE` when binding `:443`):
+   ```bash
+   tunnel-gate \
+     -addr 127.0.0.1:7501 \
+     -http-addr 127.0.0.1:18080 \
+     -db /var/lib/tunnel-gate/tunnel-gate.db \
+     -panel-host tunnel.example.com \
+     -default-domain apps.example.com \
+     -firewall-tcp-ports 10000-32767 \
+     -firewall-udp-ports 10000-32767 \
+     -tls-mux-addr :443
+   ```
+5. Open `https://tunnel.example.com` and complete the one-time **Create admin account** form. Once created, `/api/auth/setup` is permanently disabled.
+6. Manage signup mode, **anonymous quick tunnels**, default quotas (**Tunnels**, **TCP/UDP Ports**, **Custom Domains**), **anon max concurrent / TTL**, users, and **Invite Codes** from **Admin**.
+
+> **Optional CI tip:** Set a GitHub Actions Repository Variable named `DEFAULT_SERVER_URL` to bake your gateway URL into `tunnel-client-*` binaries built by [`.github/workflows/release.yml`](.github/workflows/release.yml) without hardcoding any domain in source. Self-hosters can still override it with `install.sh` / `install.ps1`, `TUNNELGATE_SERVER`, or `--server`.
+
+### Key server flags
+
+| Flag | Default | Purpose |
+| --- | --- | --- |
+| `-addr` | `127.0.0.1:7501` | Control API, Web UI, `/tls-ask`, WSS `/connect` |
+| `-http-addr` | `127.0.0.1:18080` | HTTP/WS vhost proxy (Caddy forwards here) |
+| `-db` | `/var/lib/tunnel-gate/tunnel-gate.db` | SQLite database (auto-imports legacy `-data` `apps.json` on first boot) |
+| `-admin-token-file` | `/etc/tunnel-gate/admin_token` | Break-glass admin bearer token |
+| `-panel-host` | `tunnel.example.com` | Gateway UI/API/WSS hostname (blocked from tenant registration) |
+| `-default-domain` | `""` | Wildcard domain for auto-assigned `<owner>-<name>.<defaultDomain>` URLs |
+| `-release-repo` | `chahakshahcs5/tunnel-gate` | GitHub `owner/repo` used by `/install.sh` and `/install.ps1` |
+| `-allow-signup` | `false` | Initial default for open signup (editable in Admin UI) |
+| `-allow-anon-share` | `false` | Initial default for `POST /api/public/share` (editable in Admin UI) |
+| `-firewall-tcp-ports` / `-firewall-udp-ports` | `""` | Pre-opened public port pools (recommended: `10000-32767`) |
+| `-tls-mux-addr` | `""` | Optional TLS SNI+ALPN mux address (e.g. `:443`) |
+| `-caddy-https-addr` | `127.0.0.1:8443` | Caddy loopback HTTPS address for unmatched TLS traffic |
+| `-caddy-cert-dir` | `/caddy/certificates/acme-v02.api.letsencrypt.org-directory` | Read-only Caddy cert directory for `terminate` mode |
+| `-caddy-proxy-protocol` | `true` | Send HAProxy PROXY protocol v1 header to preserve real client IP |
+
+---
 
 ## Architecture
-
-See [docs/architecture.md](docs/architecture.md) for the full dual-stack IPv4/IPv6 topology, TLS SNI+ALPN sequence diagrams, wire protocol, OCI IPv6 limits, security model, and operational notes.
 
 ```mermaid
 flowchart LR
@@ -29,97 +168,23 @@ flowchart LR
   R -->|"yamux tcp/udp"| T
 ```
 
-## Server endpoints
+---
 
-### Public (no auth)
-- `GET /healthz` — health + registered/online counts
-- `GET /llms.txt` (alias `GET /docs`) — Markdown guide for humans and AI agents (no tenant data)
-- `GET /openapi.json` — OpenAPI 3.1 schema
-- `GET /` — JSON discovery index
+## API Overview
 
-### Tunnel & TLS
-- `GET /connect` — WSS tunnel endpoint (`X-Tunnel-App`, `Authorization: Bearer <secret>`)
-- `GET /tls-ask?domain=<host>` — loopback-only Caddy `on_demand_tls` gate
+Full OpenAPI 3.1 schema: `GET /openapi.json` · Agent guide: `GET /llms.txt` (alias `GET /docs`).
 
-### Client self-service (`X-Tunnel-App` + `Authorization: Bearer <app-secret>`)
-- `GET /api/me` — own app config, live session stats, gateway firewall pool, warnings (plus free/suggested ports when `allowSelfPorts: true`)
-- `PATCH /api/me` — self-update `name`, `domains` (requires `allowSelfDomains: true`), and in-pool non-standardized `tcpPorts`/`udpPorts` (requires `allowSelfPorts: true`, capped by `maxSelfPorts`, default `3`)
-- `POST /api/me/ports` — auto-assign 1 random non-standardized TCP/UDP port from the shared firewall pool (explicit `port` is `403` unless `allowSpecificPorts: true`)
-- `DELETE /api/me/ports/{proto}/{port}` — release an assigned port back to the shared pool
-- `GET /api/me/config` — ready-to-save `tunnel-client.json` template (secret redacted)
-- `GET /api/me/events?limit=50` — caller's own recent audit/error events
-- `PATCH /api/me/domains` — update own domains (only if admin enabled `allowSelfDomains: true`)
-- `DELETE /api/me` — unregister self (deletes app, drops live session, frees domains/ports)
+- **Public:** `GET /healthz`, `GET /llms.txt`, `GET /openapi.json`, `GET /install.sh`, `GET /install.ps1`, `POST /api/public/share`
+- **Auth & Tokens:** `GET /api/auth/me`, `POST /api/auth/setup|login|logout|signup`, `GET/POST/DELETE /api/tokens[/{id}]`
+- **Tunnels (`cookie` + CSRF or `Bearer tg_pat_...`):** `GET /api/overview`, `GET/POST/PATCH/DELETE /api/apps[/{id}]`, `GET /api/apps/{id}/events`, `POST /api/apps/{id}/ports`, `DELETE /api/apps/{id}/ports/{proto}/{port}`, `POST /api/apps/{id}/rotate-secret|disconnect`
+- **Client self-service (`X-Tunnel-App` + `Bearer <app-secret>`):** `GET/PATCH/DELETE /api/me`, `GET /api/me/config|events`, `PATCH /api/me/domains`, `POST /api/me/ports`, `DELETE /api/me/ports/{proto}/{port}`
+- **Admin:** `GET /api/info|sessions|audit|metrics`, `GET/POST/PATCH/DELETE /api/admin/users[/{id}]`, `GET/POST/DELETE /api/admin/invites[/{id}]` (supports `?q=`, `?status=`, `?limit=`, `?offset=`, and bulk `DELETE ?stale=true`), `GET/PATCH /api/admin/settings`
 
-### Web UI, Auth & Personal Tokens (`tg_session` cookie or `Bearer tg_pat_...`)
-- `GET /` — embedded React SPA (returns JSON discovery when `Accept: application/json`)
-- `GET /api/auth/me`, `POST /api/auth/setup`, `POST /api/auth/login`, `POST /api/auth/logout`, `POST /api/auth/signup`
-- `GET /api/overview` — scoped summary counters, quotas, and active sessions
-- `GET/POST/DELETE /api/tokens[/{id}]` — create/list/revoke personal `tg_pat_...` API tokens
-- `GET/POST/PATCH/DELETE /api/apps[/{id}]` — user-scoped tunnel management (auto-assigned `<name>.<defaultDomain>` when `domains` is omitted; normal users use `allocateTcp`/`allocateUdp` within quotas)
-- `POST /api/apps/{id}/ports`, `DELETE /api/apps/{id}/ports/{proto}/{port}`, `GET /api/apps/{id}/events`
-- `POST /api/apps/{id}/rotate-secret`, `POST /api/apps/{id}/disconnect`
+On Invite Codes and Default Quotas, set `maxApps: -1` for unlimited tunnels and `maxPorts: 0` for HTTPS/TLS-only users (any combination works).
 
-### Admin (`role: admin` or break-glass `Authorization: Bearer <admin_token>`)
-- `GET /api/info` — gateway metadata, firewall pool, used/free/suggested ports, warnings
-- `GET /api/sessions` — live tunnels with request/connection/packet/byte/error counters
-- `GET /api/audit?app=<id>&action=<name>&limit=100` — filtered audit log (SQLite-backed when `-db` is enabled, rotating `audit.jsonl` otherwise)
-- `GET /metrics` — Prometheus text metrics
-- `GET/POST/PATCH/DELETE /api/admin/users[/{id}]` — user accounts, roles, quotas, disable/enable
-- `GET/POST/DELETE /api/admin/invites[/{id}]` — single- or multi-use invite codes
-- `GET/PATCH /api/admin/settings` — toggle open signup and default quotas
+---
 
-### Key server flags
-- `-db` — SQLite database path (default `/var/lib/tunnel-gate/tunnel-gate.db`; auto-imports `-data` `apps.json` on first boot; pass empty string for JSON-only mode)
-- `-default-domain` — default wildcard domain for auto-assigned app subdomains (separate from `-panel-host`, e.g. `trytunnelgate.example.com`)
-- `-allow-signup` — initial default for open signup without invite codes (`false` by default; toggleable in Admin UI)
-- `-firewall-tcp-ports` / `-firewall-udp-ports` — comma-separated pre-opened firewall port ranges (recommended: `10000-32767`, safely below Linux's `32768-60999` ephemeral range)
-- `-tls-mux-addr` — optional TLS SNI+ALPN mux listen address (e.g. `:443` or staging `:9443`; empty disables mux)
-- `-caddy-https-addr` — upstream Caddy HTTPS address for unmatched TLS traffic (default `127.0.0.1:8443`)
-- `-caddy-cert-dir` — read-only Caddy certificate directory for TLS `terminate` mode
-- `-caddy-proxy-protocol` — prepend HAProxy PROXY protocol v1 header when splicing to Caddy (default `true`, preserves real client IP)
-- `-audit-log` — fallback JSONL audit log path when `-db` is empty (rotates at 5 MiB)
-
-## Client CLI flags & subcommands
-- `-config <path>` — path to `tunnel-client.json`
-- `-reload-interval <dur>` — auto-reload polling interval (default `2s`; `0` disables)
-- `-whoami` — print this client's `/api/me` config, live stats, and firewall pool and exit
-- `-unregister` — call `DELETE /api/me` to remove this client's registration and exit
-- `tunnel-client connect --host <domain> [--port 443] [--alpn tg-tcp] [--listen 127.0.0.1:5432] [--insecure]` — wrap any legacy plaintext TCP client (SSH `ProxyCommand`, Postgres `<17`, MySQL) over port `443` via TLS SNI + ALPN
-- `tunnel-client share <port|target> [--server URL] [--token tg_pat_...] [--name my-demo] [--ip-allow CIDR] [--basic-user u --basic-pass p] [--access-token tok]` — quick ephemeral HTTPS tunnel that auto-deletes on `Ctrl+C`
-
-### Zero-port TCP examples (`:443`)
-
-```bash
-# PostgreSQL 17+ directly (zero wrapper, zero random port!)
-psql "postgresql://USER:PASS@db-alice.example.com:443/DB?sslmode=require&sslnegotiation=direct"
-
-# OpenSSH over port 443 (works behind corporate firewalls)
-ssh -o ProxyCommand="tunnel-client connect --host ssh-alice.example.com --alpn tg-tcp" user@ssh-alice.example.com
-
-# Postgres <17 / MySQL / DBeaver local forward over port 443
-tunnel-client connect --host db-alice.example.com --alpn tg-tcp --listen 127.0.0.1:5432
-```
-
-## Register an app
-
-```bash
-curl -sS -X POST https://tunnel.example.com/api/apps \
-  -H "Authorization: Bearer $TUNNEL_ADMIN_TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "name": "hello",
-    "domains": ["hello.com", "www.hello.com"],
-    "tcpPorts": ["20001"],
-    "udpPorts": ["20501"]
-  }' | jq '.clientConfig' > tunnel-client.json
-
-./tunnel-client -config tunnel-client.json
-```
-
-Point a DNS-only (unproxied) `A` record for `hello.com` (and `www.hello.com`) to your gateway VPS IP; Caddy automatically issues and renews Let's Encrypt TLS on first request.
-
-## Build & test
+## Build & Test
 
 ```bash
 cd web && npm install && npm run typecheck && npm run build && cd ..
@@ -129,11 +194,15 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o dis
 go build -trimpath -o dist/tunnel-client.exe ./cmd/tunnel-client
 ```
 
-## Security notes
-- Clients authenticate per app with a SHA-256-hashed secret and can only bind their explicitly registered domains and port ranges.
-- `/tls-ask` rejects non-loopback callers and forwarded headers so Caddy only issues certs for registered domains.
-- UDP is length-prefixed over the yamux WebSocket session (works through strict TCP-only firewalls; high-PPS gaming/VoIP workloads may prefer a native UDP/QUIC transport).
-- Caddy strips `CF-Connecting-IP` before proxying upstream.
+## Security Notes
+
+- Per-app secrets, invite codes, personal tokens (`tg_pat_...`), and Access Gate credentials are hashed at rest (`SHA-256` / `bcrypt`).
+- Clients can only bind their explicitly registered domains, `tlsRoutes`, and port ranges.
+- `/tls-ask` rejects non-loopback callers and forwarded headers so Caddy only issues certificates for authorized domains.
+- Cookie-authenticated mutations require `X-Requested-With: tunnel-gate` (or same-origin `Origin`).
+- Anonymous quick tunnels (`POST /api/public/share`) are disabled by default, HTTP/HTTPS-only, rate-limited per IP, capped globally, and auto-expire.
+- UDP is length-prefixed over the `yamux` WebSocket session (traverses TCP-only firewalls; high-PPS gaming/VoIP workloads may prefer native UDP/QUIC).
 
 ## License
+
 MIT
