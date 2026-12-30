@@ -4,7 +4,7 @@ import { api, formatTime } from '../api'
 import { ConfirmModal } from './ConfirmModal'
 import type { APITokenRecord } from '../types'
 
-export function KeysDocsView({ panelHost }: { panelHost: string }) {
+export function KeysDocsView({ panelHost, defaultDomain, version }: { panelHost: string; defaultDomain?: string; version?: string }) {
   const [tokens, setTokens] = useState<APITokenRecord[]>([])
   const [name, setName] = useState('')
   const [createdToken, setCreatedToken] = useState('')
@@ -52,6 +52,7 @@ export function KeysDocsView({ panelHost }: { panelHost: string }) {
   }
 
   const base = panelHost ? `https://${panelHost}` : window.location.origin
+  const appDom = defaultDomain || 'example.com'
 
   return (
     <div className="space-y-6">
@@ -118,7 +119,14 @@ export function KeysDocsView({ panelHost }: { panelHost: string }) {
 
       <div className="rounded-2xl bg-white border border-slate-200 p-5 space-y-4 shadow-xs">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <h3 className="text-sm font-semibold text-slate-900">Docs &amp; Quick Start</h3>
+          <div className="flex items-center gap-2">
+            <h3 className="text-sm font-semibold text-slate-900">Docs &amp; Quick Start</h3>
+            {version && (
+              <span className="text-[11px] px-2 py-0.5 rounded-full bg-slate-100 text-slate-600 border border-slate-200 font-mono">
+                v{version}
+              </span>
+            )}
+          </div>
           <div className="flex gap-3 text-xs">
             <a href="/llms.txt" target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-emerald-700 hover:underline font-medium">
               /llms.txt <ExternalLink className="w-3 h-3" />
@@ -141,8 +149,11 @@ curl -sS -X POST ${base}/api/me/ports \\
   -H "Content-Type: application/json" \\
   -d '{"protocol":"tcp"}'
 
+# Quick ephemeral HTTPS tunnel (auto-deletes on Ctrl+C)
+tunnel-client share 3000 --server ${base} --token tg_pat_...
+
 # Wrap SSH or Postgres <17 over port 443 (zero random port)
-ssh -o ProxyCommand="tunnel-client connect --host ssh-app.example.com --alpn tg-tcp" user@ssh-app.example.com`}</pre>
+ssh -o ProxyCommand="tunnel-client connect --host ssh-app.${appDom} --alpn tg-tcp" user@ssh-app.${appDom}`}</pre>
       </div>
 
       {revokeTarget && (

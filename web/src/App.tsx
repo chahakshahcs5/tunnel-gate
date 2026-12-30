@@ -91,6 +91,9 @@ export default function App() {
                 <Waypoints className="w-4 h-4" />
               </div>
               <span className="font-semibold tracking-tight text-slate-900">TunnelGate</span>
+              <span className="hidden sm:inline text-[11px] px-2 py-0.5 rounded-full bg-slate-100 text-slate-600 border border-slate-200 font-mono">
+                v{auth.version}
+              </span>
             </button>
 
             <nav className="flex items-center gap-1 text-sm">
@@ -141,7 +144,7 @@ export default function App() {
         {error && <div className="rounded-xl bg-red-50 border border-red-200 px-4 py-2.5 text-xs text-red-700">{error}</div>}
 
         {tab === 'keys' ? (
-          <KeysDocsView panelHost={auth.panelHost} />
+          <KeysDocsView panelHost={auth.panelHost} defaultDomain={auth.defaultDomain} version={auth.version} />
         ) : tab === 'admin' && auth.isAdmin ? (
           <AdminView currentUserId={auth.user?.id} />
         ) : selectedApp ? (
@@ -276,6 +279,17 @@ export default function App() {
           </>
         )}
       </main>
+
+      <footer className="border-t border-slate-200 bg-white/80 py-3 px-4 sm:px-6 text-[11px] text-slate-500">
+        <div className="max-w-6xl mx-auto flex flex-wrap items-center justify-between gap-2">
+          <span className="font-mono">TunnelGate v{auth.version}</span>
+          <div className="flex items-center gap-4">
+            <a href="/llms.txt" target="_blank" rel="noreferrer" className="hover:text-slate-900">/llms.txt</a>
+            <a href="/openapi.json" target="_blank" rel="noreferrer" className="hover:text-slate-900">/openapi.json</a>
+            <a href="/healthz" target="_blank" rel="noreferrer" className="hover:text-slate-900">/healthz</a>
+          </div>
+        </div>
+      </footer>
 
       {showCreate && (
         <CreateTunnelModal
